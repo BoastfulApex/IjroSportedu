@@ -171,6 +171,9 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["post"], url_path="import-excel", parser_classes=[MultiPartParser, FormParser])
     def import_excel(self, request):
         campaign, direction = self._target(request)
+        if direction == Evaluator.Direction.DEPARTMENT:
+            return Response({"detail": "Bo'limlar tizimdan olinadi — \"Tizimdan yangilash\""},
+                            status=status.HTTP_400_BAD_REQUEST)
         file = request.FILES.get("file")
         if not file:
             return Response({"detail": "Fayl talab qilinadi"}, status=status.HTTP_400_BAD_REQUEST)
@@ -181,7 +184,7 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
         if error:
             return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            items = candidate_import.parse_rows(candidate_import.read_excel(file), direction)
+            items = candidate_import.parse_rows(candidate_import.read_excel(file))
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception:  # noqa: BLE001 — buzilgan fayl openpyxl'da turli xato beradi

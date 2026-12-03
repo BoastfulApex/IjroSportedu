@@ -1,8 +1,8 @@
 """
 Nomzodlar ro'yxatini yuklash: Excel (.xlsx) fayldan yoki tizimdan (foydalanuvchilar / bo'limlar).
 
-"Bo'limlar" yo'nalishida nomzod — bo'lim nomi: Excel'da "Bo'lim" (yoki "Nomi") ustuni,
-sarlavhasiz bo'lsa A ustuni.
+"Bo'limlar" yo'nalishida nomzodlar faqat tizimdan olinadi (asosiy institutning faol bo'limlari):
+yo'nalish davrga qo'shilganda avtomatik, keyin "Tizimdan yangilash" bilan.
 
 Excel: birinchi varaq. Sarlavha qatori (birinchi 10 qatordan) ustun nomlari bo'yicha
 aniqlanadi: "F.I.Sh." (majburiy), "Bo'lim"/"Kafedra", "Lavozim". Sarlavha topilmasa —
@@ -61,10 +61,8 @@ def _find_header(rows):
     return None, None
 
 
-def parse_rows(rows, direction=None):
+def parse_rows(rows):
     """Qatorlar ro'yxati → [{"full_name", "unit_name", "position"}]."""
-    if direction == Evaluator.Direction.DEPARTMENT:
-        return _parse_department_rows(rows)
     header_index, mapping = _find_header(rows)
     if header_index is None:
         data_rows = rows
@@ -94,35 +92,6 @@ def parse_rows(rows, direction=None):
         if len(full_name) < 3:
             continue
         parsed.append({"full_name": full_name, "unit_name": _clean(unit), "position": _clean(position)})
-    return parsed
-
-
-def _parse_department_rows(rows):
-    """Bo'limlar: bitta ustun — bo'lim nomi."""
-    name_col = None
-    start = 0
-    for index, row in enumerate(rows[:HEADER_SCAN_ROWS]):
-        for col, cell in enumerate(row or ()):
-            text = _norm(cell)
-            if text and (any(k in text for k in HEADER_KEYS["unit_name"]) or text in ("nomi", "номи")):
-                name_col, start = col, index + 1
-                break
-        if name_col is not None:
-            break
-    parsed = []
-    for row in rows[start:]:
-        row = list(row or ())
-        if name_col is None:
-            if row and isinstance(row[0], (int, float)):
-                row = row[1:]
-            value = row[0] if row else None
-        else:
-            value = row[name_col] if name_col < len(row) else None
-        if value is None or isinstance(value, (int, float)):
-            continue
-        name = _clean(value)
-        if len(name) >= 3:
-            parsed.append({"full_name": name, "unit_name": "", "position": ""})
     return parsed
 
 
@@ -164,6 +133,12 @@ def add_candidates(campaign, direction, items):
         existing[key] = EvaluationCandidate.objects.create(campaign=campaign, direction=direction, **item)
         created += 1
     return {"created": created, "skipped": skipped}
+
+
+def sync_departments(campaign):
+    """"Bo'limlar" yo'nalishi nomzodlari — tizimdagi bo'limlar (yo'qlari qo'shiladi)."""
+    direction = Evaluator.Direction.DEPARTMENT
+    return add_candidates(campaign, direction, system_candidates(direction))
 
 
 def system_candidates(direction):

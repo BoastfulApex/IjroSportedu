@@ -1,6 +1,8 @@
+from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
+from . import candidates as candidate_import
 from . import services
 from .models import Direction, EvaluationCampaign, EvaluationCandidate, EvaluationVote, Evaluator, PLACE_POINTS
 
@@ -48,6 +50,21 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
                     {"detail": "Bir vaqtda faqat bitta baholash davri ochiq bo'lishi mumkin"}
                 )
         return attrs
+
+    @transaction.atomic
+    def create(self, validated_data):
+        campaign = super().create(validated_data)
+        if Direction.DEPARTMENT in campaign.directions:
+            candidate_import.sync_departments(campaign)
+        return campaign
+
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        had_departments = Direction.DEPARTMENT in instance.directions
+        campaign = super().update(instance, validated_data)
+        if not had_departments and Direction.DEPARTMENT in campaign.directions:
+            candidate_import.sync_departments(campaign)
+        return campaign
 
 
 class CampaignShortSerializer(serializers.ModelSerializer):
@@ -138,6 +155,8 @@ class EvaluationCandidateSerializer(serializers.ModelSerializer):
         direction = attrs.get("direction", getattr(self.instance, "direction", None))
         if campaign and direction not in campaign.directions:
             raise serializers.ValidationError({"detail": "Bu davrda bunday yo'nalish baholanmaydi"})
+        if direction == Direction.DEPARTMENT:
+            raise serializers.ValidationError({"detail": "Bo'limlar tizimdan olinadi — \"Tizimdan yangilash\""})
         return attrs
 
     def validate_full_name(self, value):

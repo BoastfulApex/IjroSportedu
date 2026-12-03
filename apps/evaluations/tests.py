@@ -250,14 +250,28 @@ class EvaluationTests(TestCase):
         resp = self._submit(self.kadr_head, ev, [cands[self.devon.id], other, cands[self.matbuot.id]])
         self.assertEqual(resp.status_code, 200)
 
-    def test_department_excel_import(self):
+    def test_department_candidates_only_from_system(self):
         self.client.force_authenticate(self.admin)
-        file = xlsx([["№", "Bo'lim nomi"], [1, "Kadrlar bo'limi"], [2, "Moliya bo'limi"]])
+        file = xlsx([["Bo'lim"], ["Kadrlar bo'limi"]])
         resp = self.client.post("/api/evaluations/candidates/import-excel/",
                                 {"campaign": self.campaign.id, "direction": "DEPARTMENT", "file": file})
-        self.assertEqual(resp.status_code, 200, resp.data)
-        names = set(EvaluationCandidate.objects.filter(direction="DEPARTMENT").values_list("full_name", flat=True))
-        self.assertEqual(names, {"Kadrlar bo'limi", "Moliya bo'limi"})
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/evaluations/candidates/", {
+            "campaign": self.campaign.id, "direction": "DEPARTMENT", "full_name": "Qo'lda bo'lim"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_department_candidates_synced_on_campaign_save(self):
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post("/api/evaluations/campaigns/", {
+            "name": "2027", "year": 2027, "directions": ["STAFF", "TEACHER"]}, format="json")
+        cid = resp.data["id"]
+        dept_qs = EvaluationCandidate.objects.filter(campaign_id=cid, direction="DEPARTMENT")
+        self.assertFalse(dept_qs.exists())
+        self.client.patch(f"/api/evaluations/campaigns/{cid}/", {"directions": ["DEPARTMENT", "TEACHER"]}, format="json")
+        self.assertEqual(set(dept_qs.values_list("department_id", flat=True)),
+                         {self.kadr.id, self.devon.id, self.matbuot.id})
+        resp = self.client.post("/api/evaluations/campaigns/", {"name": "2028", "year": 2028}, format="json")
+        self.assertEqual(EvaluationCandidate.objects.filter(campaign_id=resp.data["id"], direction="DEPARTMENT").count(), 3)
 
     def test_campaign_directions_rules(self):
         self.client.force_authenticate(self.admin)
