@@ -1,5 +1,8 @@
 """
-Nomzodlar ro'yxatini yuklash: Excel (.xlsx) fayldan yoki tizimdagi foydalanuvchilardan.
+Nomzodlar ro'yxatini yuklash: Excel (.xlsx) fayldan yoki tizimdan (foydalanuvchilar / bo'limlar).
+
+"Bo'limlar" yo'nalishida nomzod — bo'lim nomi: Excel'da "Bo'lim" (yoki "Nomi") ustuni,
+sarlavhasiz bo'lsa A ustuni.
 
 Excel: birinchi varaq. Sarlavha qatori (birinchi 10 qatordan) ustun nomlari bo'yicha
 aniqlanadi: "F.I.Sh." (majburiy), "Bo'lim"/"Kafedra", "Lavozim". Sarlavha topilmasa —
@@ -9,7 +12,7 @@ Takroriy nomzod (F.I.Sh. + bo'lim bir xil) qayta qo'shilmaydi.
 from django.db import transaction
 
 from apps.accounts.models import UserRoleAssignment
-from apps.organizations.models import Organization
+from apps.organizations.models import Department, Organization
 
 from .models import EvaluationCandidate, Evaluator
 
@@ -58,8 +61,10 @@ def _find_header(rows):
     return None, None
 
 
-def parse_rows(rows):
+def parse_rows(rows, direction=None):
     """Qatorlar ro'yxati → [{"full_name", "unit_name", "position"}]."""
+    if direction == Evaluator.Direction.DEPARTMENT:
+        return _parse_department_rows(rows)
     header_index, mapping = _find_header(rows)
     if header_index is None:
         data_rows = rows
@@ -92,6 +97,35 @@ def parse_rows(rows):
     return parsed
 
 
+def _parse_department_rows(rows):
+    """Bo'limlar: bitta ustun — bo'lim nomi."""
+    name_col = None
+    start = 0
+    for index, row in enumerate(rows[:HEADER_SCAN_ROWS]):
+        for col, cell in enumerate(row or ()):
+            text = _norm(cell)
+            if text and (any(k in text for k in HEADER_KEYS["unit_name"]) or text in ("nomi", "номи")):
+                name_col, start = col, index + 1
+                break
+        if name_col is not None:
+            break
+    parsed = []
+    for row in rows[start:]:
+        row = list(row or ())
+        if name_col is None:
+            if row and isinstance(row[0], (int, float)):
+                row = row[1:]
+            value = row[0] if row else None
+        else:
+            value = row[name_col] if name_col < len(row) else None
+        if value is None or isinstance(value, (int, float)):
+            continue
+        name = _clean(value)
+        if len(name) >= 3:
+            parsed.append({"full_name": name, "unit_name": "", "position": ""})
+    return parsed
+
+
 def read_excel(file):
     import openpyxl
 
@@ -120,10 +154,11 @@ def add_candidates(campaign, direction, items):
         key = _dedupe_key(item["full_name"], item["unit_name"])
         if key in existing:
             found = existing[key]
-            # Exceldan yuklangan nomzodni tizimdagi hisob bilan bog'lash
-            if item.get("user") and not found.user_id:
-                found.user = item["user"]
-                found.save(update_fields=["user", "updated_at"])
+            # Exceldan yuklangan nomzodni tizimdagi hisob / bo'lim bilan bog'lash
+            for field in ("user", "department"):
+                if item.get(field) and not getattr(found, f"{field}_id"):
+                    setattr(found, field, item[field])
+                    found.save(update_fields=[field, "updated_at"])
             skipped += 1
             continue
         existing[key] = EvaluationCandidate.objects.create(campaign=campaign, direction=direction, **item)
@@ -132,9 +167,17 @@ def add_candidates(campaign, direction, items):
 
 
 def system_candidates(direction):
-    """Tizimdagi foydalanuvchilar (asosiy institut, filiallar qatnashmaydi):
-    STAFF — bo'limga biriktirilganlar, TEACHER — kafedraga biriktirilganlar."""
+    """Tizimdan nomzodlar (asosiy institut, filiallar qatnashmaydi):
+    DEPARTMENT — faol bo'limlar, STAFF — bo'limga biriktirilganlar, TEACHER — kafedraga biriktirilganlar."""
     main = Organization.get_main()
+    if direction == Evaluator.Direction.DEPARTMENT:
+        departments = Department.objects.filter(is_active=True)
+        if main:
+            departments = departments.filter(organization=main)
+        return [
+            {"full_name": _clean(d.name), "unit_name": "", "position": "", "department": d}
+            for d in departments.order_by("name")
+        ]
     qs = UserRoleAssignment.objects.filter(
         is_active=True, user__is_active=True, user__is_archived=False,
     ).select_related("user", "department", "chair")

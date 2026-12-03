@@ -2,8 +2,8 @@
 Yil yakunida xodimlar va professor-o'qituvchilarni baholash.
 
 Baholash davri (EvaluationCampaign) ichida har bir baholovchi bo'lim (Evaluator) o'z
-mezoni bo'yicha bitta yo'nalishda (xodimlar yoki professor-o'qituvchilar) 1, 2, 3-o'rinlarga
-nomzod tanlaydi. O'rinlar ballga aylanadi: 1 → 10, 2 → 8, 3 → 5. Natija — ballar yig'indisi.
+mezoni bo'yicha bitta yo'nalishda (bo'limlar, xodimlar yoki professor-o'qituvchilar — davr
+uchun tanlanganlari) 1, 2, 3-o'rinlarga nomzod tanlaydi. O'rinlar ballga aylanadi: 1 → 10, 2 → 8, 3 → 5. Natija — ballar yig'indisi.
 
 Ovozni shaxs emas, bo'lim beradi: bo'lim boshlig'i (DEPT_HEAD yoki is_head) yoki
 super admin belgilagan mas'ul shaxs (responsible_user, masalan "Matbuot kotibi" lavozimi).
@@ -14,6 +14,18 @@ from django.db.models import Q
 
 # O'rin → ball
 PLACE_POINTS = {1: 10, 2: 8, 3: 5}
+
+
+class Direction(models.TextChoices):
+    """Kimlar baholanadi. Har yili davr uchun kerakli yo'nalishlar tanlanadi
+    (masalan 2026: bo'limlar va professor-o'qituvchilar)."""
+    DEPARTMENT = "DEPARTMENT", "Bo'limlar"
+    STAFF = "STAFF", "Xodimlar"
+    TEACHER = "TEACHER", "Professor-o'qituvchilar"
+
+
+def default_directions():
+    return [Direction.DEPARTMENT.value, Direction.TEACHER.value]
 
 
 class EvaluationCampaign(models.Model):
@@ -28,6 +40,8 @@ class EvaluationCampaign(models.Model):
         "Holat", max_length=10, choices=Status.choices, default=Status.DRAFT, db_index=True
     )
     deadline = models.DateField("Ovoz berish muddati", null=True, blank=True)
+    # Shu davrda baholanadigan yo'nalishlar (Direction qiymatlari ro'yxati)
+    directions = models.JSONField("Yo'nalishlar", default=default_directions)
     # Natijalarni super admin va rektordan tashqari barcha xodimlarga ko'rsatish
     results_public = models.BooleanField("Natijalar hammaga ochiq", default=False)
     created_by = models.ForeignKey(
@@ -49,9 +63,7 @@ class EvaluationCampaign(models.Model):
 class Evaluator(models.Model):
     """Baholovchi bo'lim: bitta davr, bitta yo'nalish, o'z mezoni."""
 
-    class Direction(models.TextChoices):
-        STAFF = "STAFF", "Xodimlar"
-        TEACHER = "TEACHER", "Professor-o'qituvchilar"
+    Direction = Direction
 
     campaign = models.ForeignKey(
         EvaluationCampaign, on_delete=models.CASCADE, related_name="evaluators",
@@ -131,10 +143,14 @@ class EvaluationCandidate(models.Model):
     full_name = models.CharField("F.I.Sh.", max_length=255)
     unit_name = models.CharField("Bo'lim / kafedra", max_length=255, blank=True)
     position = models.CharField("Lavozim", max_length=255, blank=True)
-    # Tizimdagi hisob bilan bog'lanish (bo'lsa) — o'ziga ovoz berishni taqiqlash uchun
+    # Tizimdagi hisob / bo'lim bilan bog'lanish (bo'lsa) — o'ziga ovoz berishni taqiqlash uchun
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="evaluation_candidacies", verbose_name="Foydalanuvchi",
+    )
+    department = models.ForeignKey(
+        "organizations.Department", on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="evaluation_candidacies", verbose_name="Bo'lim",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)

@@ -2,7 +2,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from . import services
-from .models import EvaluationCampaign, EvaluationCandidate, Evaluator, PLACE_POINTS
+from .models import Direction, EvaluationCampaign, EvaluationCandidate, EvaluationVote, Evaluator, PLACE_POINTS
 
 
 # ── Baholash davri ───────────────────────────────────────────────────────────
@@ -16,10 +16,26 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
     class Meta:
         model = EvaluationCampaign
         fields = [
-            "id", "name", "year", "status", "status_display", "deadline", "results_public",
+            "id", "name", "year", "status", "status_display", "deadline", "directions", "results_public",
             "created_by_name", "created_at", "updated_at", "evaluators_count", "submitted_count",
         ]
         read_only_fields = ["created_at", "updated_at"]
+
+    def validate_directions(self, value):
+        if not isinstance(value, list) or not value:
+            raise serializers.ValidationError("Kamida bitta yo'nalishni tanlang")
+        if any(d not in Direction.values for d in value):
+            raise serializers.ValidationError("Yo'nalish noto'g'ri")
+        # Tartib doim bir xil: Direction e'lon qilingan tartibda
+        value = [d for d in Direction.values if d in value]
+        if self.instance:
+            removed = set(self.instance.directions) - set(value)
+            voted = EvaluationVote.objects.filter(
+                evaluator__campaign=self.instance, evaluator__direction__in=removed
+            ).exists()
+            if voted:
+                raise serializers.ValidationError("Ovoz berilgan yo'nalishni olib tashlab bo'lmaydi")
+        return value
 
     def validate(self, attrs):
         status = attrs.get("status", getattr(self.instance, "status", None))
@@ -39,7 +55,7 @@ class CampaignShortSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = EvaluationCampaign
-        fields = ["id", "name", "year", "status", "status_display", "deadline"]
+        fields = ["id", "name", "year", "status", "status_display", "deadline", "directions"]
 
 
 # ── Baholovchi bo'lim (super admin) ──────────────────────────────────────────
@@ -80,6 +96,8 @@ class EvaluatorSerializer(serializers.ModelSerializer):
         campaign = attrs.get("campaign", getattr(self.instance, "campaign", None))
         department = attrs.get("department", getattr(self.instance, "department", None))
         direction = attrs.get("direction", getattr(self.instance, "direction", None))
+        if campaign and direction not in campaign.directions:
+            raise serializers.ValidationError({"detail": "Bu davrda bunday yo'nalish baholanmaydi"})
         duplicates = Evaluator.objects.filter(campaign=campaign, department=department, direction=direction)
         if self.instance:
             duplicates = duplicates.exclude(pk=self.instance.pk)
@@ -112,7 +130,15 @@ class EvaluationCandidateSerializer(serializers.ModelSerializer):
         ]
 
     def get_has_account(self, obj):
-        return obj.user_id is not None
+        """Tizimdagi hisob yoki bo'lim bilan bog'langan."""
+        return obj.user_id is not None or obj.department_id is not None
+
+    def validate(self, attrs):
+        campaign = attrs.get("campaign", getattr(self.instance, "campaign", None))
+        direction = attrs.get("direction", getattr(self.instance, "direction", None))
+        if campaign and direction not in campaign.directions:
+            raise serializers.ValidationError({"detail": "Bu davrda bunday yo'nalish baholanmaydi"})
+        return attrs
 
     def validate_full_name(self, value):
         value = " ".join(value.split())
@@ -170,6 +196,8 @@ class SubmitVotesSerializer(serializers.Serializer):
             )
         if any(c.user_id == user.id for c in chosen):
             raise serializers.ValidationError({"detail": "O'zingizga ovoz bera olmaysiz"})
+        if any(c.department_id and c.department_id == evaluator.department_id for c in chosen):
+            raise serializers.ValidationError({"detail": "O'z bo'limingizga ovoz bera olmaysiz"})
         return attrs
 
     def save(self, **kwargs):

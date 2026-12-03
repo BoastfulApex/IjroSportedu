@@ -54,7 +54,8 @@ class EvaluationTests(TestCase):
         self.rector = user("rektor@test.uz", Role.INSTITUTE_LEADER)
         self.admin = user("sa@test.uz", Role.SUPER_ADMIN)
 
-        self.campaign = EvaluationCampaign.objects.create(name="2026", year=2026, status="OPEN")
+        self.campaign = EvaluationCampaign.objects.create(
+            name="2026", year=2026, status="OPEN", directions=["DEPARTMENT", "STAFF", "TEACHER"])
         self.ev_kadr = Evaluator.objects.create(
             campaign=self.campaign, department=self.kadr, direction="STAFF", criteria="Intizom")
         self.ev_devon = Evaluator.objects.create(
@@ -233,3 +234,52 @@ class EvaluationTests(TestCase):
         self.assertEqual(resp.status_code, 400)  # bitta ochiq davr
         resp = self.client.post("/api/evaluations/campaigns/", {"name": "X", "year": 2027})
         self.assertEqual(resp.status_code, 201)
+
+    # ── Yo'nalishlar: bo'limlar ─────────────────────────────────
+
+    def test_department_direction_system_import_and_self_vote(self):
+        add_candidates(self.campaign, "DEPARTMENT", system_candidates("DEPARTMENT"))
+        cands = {c.department_id: c for c in EvaluationCandidate.objects.filter(campaign=self.campaign,
+                                                                                 direction="DEPARTMENT")}
+        self.assertEqual(set(cands), {self.kadr.id, self.devon.id, self.matbuot.id})  # filial bo'limi yo'q
+        ev = Evaluator.objects.create(campaign=self.campaign, department=self.kadr, direction="DEPARTMENT",
+                                      criteria="Intizom")
+        own = [cands[self.kadr.id], cands[self.devon.id], cands[self.matbuot.id]]
+        self.assertEqual(self._submit(self.kadr_head, ev, own).status_code, 400)  # o'z bo'limiga
+        other = EvaluationCandidate.objects.create(campaign=self.campaign, direction="DEPARTMENT", full_name="Boshqa bo'lim")
+        resp = self._submit(self.kadr_head, ev, [cands[self.devon.id], other, cands[self.matbuot.id]])
+        self.assertEqual(resp.status_code, 200)
+
+    def test_department_excel_import(self):
+        self.client.force_authenticate(self.admin)
+        file = xlsx([["№", "Bo'lim nomi"], [1, "Kadrlar bo'limi"], [2, "Moliya bo'limi"]])
+        resp = self.client.post("/api/evaluations/candidates/import-excel/",
+                                {"campaign": self.campaign.id, "direction": "DEPARTMENT", "file": file})
+        self.assertEqual(resp.status_code, 200, resp.data)
+        names = set(EvaluationCandidate.objects.filter(direction="DEPARTMENT").values_list("full_name", flat=True))
+        self.assertEqual(names, {"Kadrlar bo'limi", "Moliya bo'limi"})
+
+    def test_campaign_directions_rules(self):
+        self.client.force_authenticate(self.admin)
+        resp = self.client.post("/api/evaluations/campaigns/", {"name": "X", "year": 2027}, format="json")
+        self.assertEqual(resp.data["directions"], ["DEPARTMENT", "TEACHER"])  # standart
+        cid = resp.data["id"]
+        url = f"/api/evaluations/campaigns/{cid}/"
+        self.assertEqual(self.client.patch(url, {"directions": []}, format="json").status_code, 400)
+        self.assertEqual(self.client.patch(url, {"directions": ["BAD"]}, format="json").status_code, 400)
+        resp = self.client.patch(url, {"directions": ["TEACHER", "STAFF"]}, format="json")
+        self.assertEqual(resp.data["directions"], ["STAFF", "TEACHER"])
+        # Tanlanmagan yo'nalishga baholovchi / nomzod qo'shib bo'lmaydi
+        resp = self.client.post("/api/evaluations/evaluators/", {
+            "campaign": cid, "department": self.kadr.id, "direction": "DEPARTMENT", "criteria": "x"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/evaluations/candidates/import-system/",
+                                {"campaign": cid, "direction": "DEPARTMENT"}, format="json")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_cannot_remove_direction_with_votes(self):
+        self._submit(self.kadr_head, self.ev_kadr, self.staff[:3])
+        self.client.force_authenticate(self.admin)
+        resp = self.client.patch(f"/api/evaluations/campaigns/{self.campaign.id}/",
+                                 {"directions": ["DEPARTMENT", "TEACHER"]}, format="json")
+        self.assertEqual(resp.status_code, 400)

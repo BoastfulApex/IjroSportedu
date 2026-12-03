@@ -158,12 +158,14 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
         except ProtectedError:
             raise ValidationError({"detail": "Bu nomzodga ovoz berilgan — o'chirib bo'lmaydi"})
 
-    def _target(self, request):
-        """So'rovdagi davr va yo'nalish."""
+    def _target(self, request, require_active=True):
+        """So'rovdagi davr va yo'nalish (yuklash uchun — davrda tanlangan yo'nalish bo'lishi shart)."""
         campaign = get_object_or_404(EvaluationCampaign, pk=request.data.get("campaign") or 0)
         direction = request.data.get("direction")
         if direction not in Evaluator.Direction.values:
             raise ValidationError({"detail": "Yo'nalish noto'g'ri"})
+        if require_active and direction not in campaign.directions:
+            raise ValidationError({"detail": "Bu davrda bunday yo'nalish baholanmaydi"})
         return campaign, direction
 
     @action(detail=False, methods=["post"], url_path="import-excel", parser_classes=[MultiPartParser, FormParser])
@@ -179,7 +181,7 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
         if error:
             return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
         try:
-            items = candidate_import.parse_rows(candidate_import.read_excel(file))
+            items = candidate_import.parse_rows(candidate_import.read_excel(file), direction)
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except Exception:  # noqa: BLE001 — buzilgan fayl openpyxl'da turli xato beradi
@@ -199,7 +201,7 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["post"])
     def clear(self, request):
         """Ovoz berilmagan nomzodlarni o'chiradi (ovoz berilganlari qoladi)."""
-        campaign, direction = self._target(request)
+        campaign, direction = self._target(request, require_active=False)
         qs = EvaluationCandidate.objects.filter(campaign=campaign, direction=direction, votes__isnull=True)
         deleted, _ = qs.delete()
         return Response({"deleted": deleted})
