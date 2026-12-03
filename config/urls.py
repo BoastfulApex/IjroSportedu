@@ -16,6 +16,7 @@ urlpatterns = [
     path("api/notifications/", include("apps.notifications.urls")),
     path("api/plans/", include("apps.plans.urls")),
     path("api/orders/", include("apps.orders.urls")),
+    path("api/evaluations/", include("apps.evaluations.urls")),
 ]
 
 # Django admin — faqat ADMIN_URL berilganda (production'da standart: o'chirilgan)

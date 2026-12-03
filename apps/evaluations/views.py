@@ -1,0 +1,205 @@
+from django.db.models import Count, Exists, OuterRef, Prefetch, ProtectedError, Q
+from django.shortcuts import get_object_or_404
+from rest_framework import status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.parsers import FormParser, MultiPartParser
+from rest_framework.permissions import SAFE_METHODS, IsAuthenticated
+from rest_framework.response import Response
+
+from apps.accounts.models import UserRoleAssignment
+
+from apps.core.uploads import validate_upload
+
+from . import candidates as candidate_import
+from . import services
+from .models import EvaluationCampaign, EvaluationCandidate, Evaluator, EvaluationVote
+from .serializers import (
+    EvaluationCampaignSerializer,
+    EvaluationCandidateSerializer,
+    EvaluatorSerializer,
+    MyEvaluatorSerializer,
+    SubmitVotesSerializer,
+)
+
+
+def can_manage(user):
+    return user.is_super_admin()
+
+
+def can_view_all(user):
+    """Barcha davrlar, jarayon va natijalar: super admin va rektor."""
+    return user.is_super_admin() or user.is_institute_leader()
+
+
+def _direction_param(request):
+    direction = request.query_params.get("direction", Evaluator.Direction.STAFF)
+    if direction not in Evaluator.Direction.values:
+        raise ValidationError({"detail": "Yo'nalish noto'g'ri"})
+    return direction
+
+
+class EvaluationCampaignViewSet(viewsets.ModelViewSet):
+    """Baholash davrlari. Boshqarish — super admin; ko'rish — super admin, rektor,
+    natijalar ochiq bo'lsa — hamma."""
+    permission_classes = [IsAuthenticated]
+    serializer_class = EvaluationCampaignSerializer
+    pagination_class = None
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = EvaluationCampaign.objects.select_related("created_by").annotate(
+            evaluators_count=Count("evaluators", distinct=True),
+            submitted_count=Count(
+                "evaluators", filter=Q(evaluators__submitted_at__isnull=False), distinct=True
+            ),
+        )
+        if can_view_all(user):
+            return qs
+        # Ovoz beruvchiga nomzodlar ro'yxati kerak — o'zi qatnashayotgan ochiq davr
+        return qs.filter(
+            Q(results_public=True)
+            | Q(status=EvaluationCampaign.Status.OPEN, evaluators__in=Evaluator.objects.filter(
+                Evaluator.voter_filter(user)))
+        ).distinct()
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method not in SAFE_METHODS and not can_manage(request.user):
+            raise PermissionDenied("Ruxsat yo'q")
+
+    def perform_create(self, serializer):
+        serializer.save(created_by=self.request.user)
+
+    @action(detail=True, methods=["get"])
+    def results(self, request, pk=None):
+        campaign = self.get_object()
+        if not (can_view_all(request.user) or campaign.results_public):
+            raise PermissionDenied("Ruxsat yo'q")
+        return Response(services.results(campaign, _direction_param(request)))
+
+
+class EvaluatorViewSet(viewsets.ModelViewSet):
+    """Baholovchi bo'limlar. Boshqarish — super admin, jarayonni ko'rish — rektor ham.
+    `my` va `submit` — ovoz beruvchi (bo'lim boshlig'i yoki mas'ul shaxs)."""
+    permission_classes = [IsAuthenticated]
+    serializer_class = EvaluatorSerializer
+    pagination_class = None
+    filterset_fields = ["campaign", "direction"]
+
+    def get_queryset(self):
+        user = self.request.user
+        head_roles = UserRoleAssignment.objects.filter(is_active=True).filter(
+            Q(role=UserRoleAssignment.Role.DEPT_HEAD) | Q(is_head=True)
+        ).select_related("user")
+        qs = Evaluator.objects.select_related(
+            "campaign", "department", "responsible_user", "submitted_by"
+        ).prefetch_related(
+            Prefetch("department__role_assignments", queryset=head_roles, to_attr="head_roles"),
+            Prefetch("votes", queryset=EvaluationVote.objects.select_related("candidate")),
+        )
+        if self.action in ("my", "submit"):
+            return qs.filter(Evaluator.voter_filter(user))
+        if can_view_all(user):
+            return qs
+        return qs.none()
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method not in SAFE_METHODS and self.action != "submit" and not can_manage(request.user):
+            raise PermissionDenied("Ruxsat yo'q")
+
+    @action(detail=False, methods=["get"])
+    def my(self, request):
+        """Ochiq davrdagi baholashlarim (eslatma oynasi va baholash sahifasi uchun)."""
+        qs = self.get_queryset().filter(campaign__status=EvaluationCampaign.Status.OPEN)
+        return Response(MyEvaluatorSerializer(qs, many=True).data)
+
+    @action(detail=True, methods=["post"])
+    def submit(self, request, pk=None):
+        evaluator = get_object_or_404(self.get_queryset(), pk=pk)
+        serializer = SubmitVotesSerializer(
+            data=request.data, context={"request": request, "evaluator": evaluator}
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        evaluator = get_object_or_404(self.get_queryset(), pk=pk)
+        return Response(MyEvaluatorSerializer(evaluator).data, status=status.HTTP_200_OK)
+
+
+class EvaluationCandidateViewSet(viewsets.ModelViewSet):
+    """Ovoz berish uchun nomzodlar ro'yxati (davr + yo'nalish).
+    Boshqarish (qo'shish, Excel/tizimdan yuklash, o'chirish) — super admin;
+    ko'rish — rektor va shu davr/yo'nalishda ovoz beruvchilar (ochiq davrda)."""
+    permission_classes = [IsAuthenticated]
+    serializer_class = EvaluationCandidateSerializer
+    pagination_class = None
+    filterset_fields = ["campaign", "direction"]
+    search_fields = ["full_name", "unit_name"]
+
+    def get_queryset(self):
+        user = self.request.user
+        qs = EvaluationCandidate.objects.annotate(votes_count=Count("votes"))
+        if can_view_all(user):
+            return qs
+        voter_in = Evaluator.objects.filter(
+            Evaluator.voter_filter(user), campaign=OuterRef("campaign"), direction=OuterRef("direction"),
+        )
+        return qs.filter(Exists(voter_in), campaign__status=EvaluationCampaign.Status.OPEN)
+
+    def check_permissions(self, request):
+        super().check_permissions(request)
+        if request.method not in SAFE_METHODS and not can_manage(request.user):
+            raise PermissionDenied("Ruxsat yo'q")
+
+    def perform_destroy(self, instance):
+        try:
+            instance.delete()
+        except ProtectedError:
+            raise ValidationError({"detail": "Bu nomzodga ovoz berilgan — o'chirib bo'lmaydi"})
+
+    def _target(self, request):
+        """So'rovdagi davr va yo'nalish."""
+        campaign = get_object_or_404(EvaluationCampaign, pk=request.data.get("campaign") or 0)
+        direction = request.data.get("direction")
+        if direction not in Evaluator.Direction.values:
+            raise ValidationError({"detail": "Yo'nalish noto'g'ri"})
+        return campaign, direction
+
+    @action(detail=False, methods=["post"], url_path="import-excel", parser_classes=[MultiPartParser, FormParser])
+    def import_excel(self, request):
+        campaign, direction = self._target(request)
+        file = request.FILES.get("file")
+        if not file:
+            return Response({"detail": "Fayl talab qilinadi"}, status=status.HTTP_400_BAD_REQUEST)
+        if not file.name.lower().endswith(".xlsx"):
+            return Response({"detail": "Faqat .xlsx fayl qabul qilinadi (Excel'da \"Saqlash\" → .xlsx)"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        error = validate_upload(file, kind="excel")
+        if error:
+            return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            items = candidate_import.parse_rows(candidate_import.read_excel(file))
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:  # noqa: BLE001 — buzilgan fayl openpyxl'da turli xato beradi
+            return Response({"detail": "Faylni o'qib bo'lmadi — Excel (.xlsx) ekanini tekshiring"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not items:
+            return Response({"detail": "Faylda nomzod topilmadi. Birinchi qatorda \"F.I.Sh.\" ustuni bo'lsin"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response(candidate_import.add_candidates(campaign, direction, items))
+
+    @action(detail=False, methods=["post"], url_path="import-system")
+    def import_system(self, request):
+        campaign, direction = self._target(request)
+        items = candidate_import.system_candidates(direction)
+        return Response(candidate_import.add_candidates(campaign, direction, items))
+
+    @action(detail=False, methods=["post"])
+    def clear(self, request):
+        """Ovoz berilmagan nomzodlarni o'chiradi (ovoz berilganlari qoladi)."""
+        campaign, direction = self._target(request)
+        qs = EvaluationCandidate.objects.filter(campaign=campaign, direction=direction, votes__isnull=True)
+        deleted, _ = qs.delete()
+        return Response({"deleted": deleted})
