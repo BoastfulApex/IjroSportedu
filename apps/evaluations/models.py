@@ -7,6 +7,10 @@ uchun tanlanganlari) 1, 2, 3-o'rinlarga nomzod tanlaydi. O'rinlar ballga aylanad
 
 Ovozni shaxs emas, bo'lim beradi: bo'lim boshlig'i (DEPT_HEAD yoki is_head) yoki
 super admin belgilagan mas'ul shaxs (responsible_user, masalan "Matbuot kotibi" lavozimi).
+
+Rahbariyat (rektor, prorektorlar — bo'limga biriktirilmagan foydalanuvchilar) davr oynasida
+belgilanadi: har biri har yo'nalish uchun bo'limsiz baholovchi (department=None,
+responsible_user=rahbar) bo'ladi, umumiy mezon va yuqoriroq ballar bilan (standart 15/12/8).
 """
 from django.conf import settings
 from django.db import models
@@ -28,6 +32,11 @@ def default_directions():
     return [Direction.DEPARTMENT.value, Direction.TEACHER.value]
 
 
+def default_leader_points():
+    """Rahbariyat ovozi: 1, 2, 3-o'rin ballari."""
+    return [15, 12, 8]
+
+
 class EvaluationCampaign(models.Model):
     class Status(models.TextChoices):
         DRAFT = "DRAFT", "Tayyorlanmoqda"
@@ -42,6 +51,9 @@ class EvaluationCampaign(models.Model):
     deadline = models.DateField("Ovoz berish muddati", null=True, blank=True)
     # Shu davrda baholanadigan yo'nalishlar (Direction qiymatlari ro'yxati)
     directions = models.JSONField("Yo'nalishlar", default=default_directions)
+    # Rahbariyat: o'rin ballari [1, 2, 3] va yo'nalish bo'yicha umumiy mezon {direction: matn}
+    leader_points = models.JSONField("Rahbariyat ballari", default=default_leader_points)
+    leader_criteria = models.JSONField("Rahbariyat mezoni", default=dict, blank=True)
     # Natijalarni super admin va rektordan tashqari barcha xodimlarga ko'rsatish
     results_public = models.BooleanField("Natijalar hammaga ochiq", default=False)
     created_by = models.ForeignKey(
@@ -61,7 +73,8 @@ class EvaluationCampaign(models.Model):
 
 
 class Evaluator(models.Model):
-    """Baholovchi bo'lim: bitta davr, bitta yo'nalish, o'z mezoni."""
+    """Baholovchi: bitta davr, bitta yo'nalish, o'z mezoni.
+    Bo'lim (department) yoki rahbariyat a'zosi (department=None, responsible_user=rahbar)."""
 
     Direction = Direction
 
@@ -69,13 +82,14 @@ class Evaluator(models.Model):
         EvaluationCampaign, on_delete=models.CASCADE, related_name="evaluators",
         verbose_name="Baholash davri",
     )
+    # Bo'sh — rahbariyat a'zosi (responsible_user)
     department = models.ForeignKey(
-        "organizations.Department", on_delete=models.CASCADE,
+        "organizations.Department", on_delete=models.CASCADE, null=True, blank=True,
         related_name="evaluator_entries", verbose_name="Baholovchi bo'lim",
     )
     direction = models.CharField("Yo'nalish", max_length=10, choices=Direction.choices, db_index=True)
     criteria = models.TextField("Mezon")
-    # Bo'sh bo'lsa — bo'lim boshlig'i ovoz beradi
+    # Bo'sh bo'lsa — bo'lim boshlig'i ovoz beradi; rahbariyatda — rahbarning o'zi
     responsible_user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="evaluator_responsibilities", verbose_name="Mas'ul shaxs",
@@ -96,15 +110,38 @@ class Evaluator(models.Model):
             models.UniqueConstraint(
                 fields=["campaign", "department", "direction"],
                 name="unique_evaluator_per_campaign_direction",
-            )
+            ),
+            models.UniqueConstraint(
+                fields=["campaign", "responsible_user", "direction"],
+                condition=Q(department__isnull=True),
+                name="unique_leader_evaluator_per_campaign_direction",
+            ),
         ]
 
     def __str__(self):
-        return f"{self.department.name} — {self.get_direction_display()}"
+        return f"{self.label} — {self.get_direction_display()}"
+
+    @property
+    def is_leader(self):
+        return self.department_id is None
+
+    @property
+    def label(self):
+        """Ro'yxat va natijalarda ko'rinadigan nom."""
+        if self.is_leader:
+            name = self.responsible_user.full_name if self.responsible_user_id else "—"
+            return f"Rahbariyat: {name}"
+        return self.department.name
 
     @property
     def is_submitted(self):
         return self.submitted_at is not None
+
+    def place_points(self):
+        """O'rin → ball: bo'limlar uchun PLACE_POINTS, rahbariyat uchun davr sozlamasi."""
+        if self.is_leader:
+            return dict(zip(sorted(PLACE_POINTS), self.campaign.leader_points))
+        return PLACE_POINTS
 
     @staticmethod
     def head_department_ids(user):
@@ -190,5 +227,5 @@ class EvaluationVote(models.Model):
         return f"{self.evaluator} → {self.candidate} ({self.place}-o'rin)"
 
     def save(self, *args, **kwargs):
-        self.points = PLACE_POINTS[self.place]
+        self.points = self.evaluator.place_points()[self.place]
         super().save(*args, **kwargs)

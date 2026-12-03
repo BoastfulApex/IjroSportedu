@@ -48,7 +48,10 @@ class EvaluationCampaignViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = EvaluationCampaign.objects.select_related("created_by").annotate(
+        leader_evaluators = Evaluator.objects.filter(department=None).select_related("responsible_user")
+        qs = EvaluationCampaign.objects.select_related("created_by").prefetch_related(
+            Prefetch("evaluators", queryset=leader_evaluators, to_attr="leader_evaluators")
+        ).annotate(
             evaluators_count=Count("evaluators", distinct=True),
             submitted_count=Count(
                 "evaluators", filter=Q(evaluators__submitted_at__isnull=False), distinct=True
@@ -70,6 +73,13 @@ class EvaluationCampaignViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
+
+    @action(detail=False, methods=["get"], url_path="leader-options")
+    def leader_options(self, request):
+        """Rahbariyatga tanlash uchun: bo'limga biriktirilmagan foydalanuvchilar."""
+        if not can_manage(request.user):
+            raise PermissionDenied("Ruxsat yo'q")
+        return Response(services.leader_options())
 
     @action(detail=True, methods=["get"])
     def results(self, request, pk=None):
@@ -108,6 +118,11 @@ class EvaluatorViewSet(viewsets.ModelViewSet):
         super().check_permissions(request)
         if request.method not in SAFE_METHODS and self.action != "submit" and not can_manage(request.user):
             raise PermissionDenied("Ruxsat yo'q")
+
+    def perform_destroy(self, instance):
+        if instance.is_leader:
+            raise ValidationError({"detail": "Rahbariyat davr oynasida (\"Tahrirlash\") boshqariladi"})
+        instance.delete()
 
     @action(detail=False, methods=["get"])
     def my(self, request):

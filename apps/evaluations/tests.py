@@ -297,3 +297,47 @@ class EvaluationTests(TestCase):
         resp = self.client.patch(f"/api/evaluations/campaigns/{self.campaign.id}/",
                                  {"directions": ["DEPARTMENT", "TEACHER"]}, format="json")
         self.assertEqual(resp.status_code, 400)
+
+    # ── Rahbariyat ──────────────────────────────────────────────
+
+    def test_leadership(self):
+        self.client.force_authenticate(self.admin)
+        resp = self.client.get("/api/evaluations/campaigns/leader-options/")
+        self.assertEqual([o["id"] for o in resp.data], [self.rector.id])  # bo'limsiz, super admin emas
+        url = f"/api/evaluations/campaigns/{self.campaign.id}/"
+        criteria = {"DEPARTMENT": "Eng katta hissa", "STAFF": "Eng katta hissa", "TEACHER": "Eng katta hissa"}
+        # bo'limga biriktirilgan foydalanuvchi rahbariyat bo'la olmaydi; mezonsiz ham bo'lmaydi
+        self.assertEqual(self.client.patch(url, {"leaders": [self.kadr_head.id], "leader_criteria": criteria},
+                                           format="json").status_code, 400)
+        self.assertEqual(self.client.patch(url, {"leaders": [self.rector.id]}, format="json").status_code, 400)
+        self.assertEqual(self.client.patch(url, {"leader_points": [5, 10, 1]}, format="json").status_code, 400)
+        resp = self.client.patch(url, {"leaders": [self.rector.id], "leader_criteria": criteria}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["leaders_info"], [{"id": self.rector.id, "full_name": self.rector.full_name}])
+        leader_evs = Evaluator.objects.filter(campaign=self.campaign, department=None)
+        self.assertEqual(set(leader_evs.values_list("direction", flat=True)), {"DEPARTMENT", "STAFF", "TEACHER"})
+
+        # rahbariyat baholovchisi umumiy CRUD orqali o'zgarmaydi
+        ev = leader_evs.get(direction="STAFF")
+        self.assertEqual(self.client.delete(f"/api/evaluations/evaluators/{ev.id}/").status_code, 400)
+        self.assertEqual(self.client.patch(f"/api/evaluations/evaluators/{ev.id}/", {"criteria": "x"},
+                                           format="json").status_code, 400)
+
+        self.client.force_authenticate(self.rector)
+        my = self.client.get("/api/evaluations/evaluators/my/").data
+        self.assertEqual(len(my), 3)
+        self.assertTrue(all(e["is_leader"] and e["place_points"] == [15, 12, 8] for e in my))
+        self.assertEqual(self._submit(self.rector, ev, self.staff[:3]).status_code, 200)
+        self.assertEqual(sorted(ev.votes.values_list("points", flat=True)), [8, 12, 15])
+        self._submit(self.kadr_head, self.ev_kadr, self.staff[:3])
+
+        self.client.force_authenticate(self.admin)
+        rows = self.client.get(f"/api/evaluations/campaigns/{self.campaign.id}/results/?direction=STAFF").data
+        self.assertEqual((rows[0]["candidate_id"], rows[0]["points"], rows[0]["leader_points"]),
+                         (self.staff[0].id, 25, 15))
+        # ballar o'zgarsa — berilgan ovozlar qayta hisoblanadi
+        self.client.patch(url, {"leader_points": [20, 10, 5]}, format="json")
+        rows = self.client.get(f"/api/evaluations/campaigns/{self.campaign.id}/results/?direction=STAFF").data
+        self.assertEqual((rows[0]["points"], rows[0]["leader_points"]), (30, 20))
+        # ovoz bergan rahbarni olib tashlab bo'lmaydi
+        self.assertEqual(self.client.patch(url, {"leaders": []}, format="json").status_code, 400)
