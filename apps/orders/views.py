@@ -10,6 +10,7 @@ from apps.tasks.models import Task, TaskAssignee
 from apps.accounts.permissions import CanCreateTask, CanCreateOrder
 from apps.accounts.models import UserRoleAssignment
 from .models import Order, OrderItem, OrderItemApprover, OrderAttachment, OrderItemAcknowledgment
+from .filters import filter_orders, prefix_counts
 from .serializers import (
     OrderSerializer, OrderListSerializer,
     OrderItemSerializer, OrderItemCreateSerializer,
@@ -44,7 +45,7 @@ class OrderViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action == "download_attachment":
             return [AllowAny()]
-        if self.action in ["retrieve", "approve_item", "list"]:
+        if self.action in ["retrieve", "approve_item", "list", "number_prefixes"]:
             return [IsAuthenticated()]
         return [IsAuthenticated(), CanCreateOrder()]
 
@@ -54,6 +55,22 @@ class OrderViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
+        qs = self._visible_orders()
+        if self.action == "list":
+            qs = filter_orders(qs, self.request.query_params)
+        return qs
+
+    @action(detail=False, methods=["get"], url_path="number-prefixes")
+    def number_prefixes(self, request):
+        """Raqam prefikslari (U, T, ...) va soni — prefiksdan boshqa filtrlar hisobga olinadi."""
+        qs = filter_orders(
+            self._visible_orders().prefetch_related(None),
+            request.query_params,
+            skip_prefix=True,
+        )
+        return Response(prefix_counts(qs))
+
+    def _visible_orders(self):
         from django.db.models import Q
         qs = Order.objects.prefetch_related(
             "items__task__assignees__user",
