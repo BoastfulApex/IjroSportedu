@@ -7,7 +7,8 @@ from rest_framework.parsers import JSONParser, MultiPartParser, FormParser
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from apps.tasks.models import Task, TaskAssignee
-from apps.accounts.permissions import CanCreateTask, CanCreateOrder
+from apps.accounts.permissions import CanCreateTask, CanCreateOrder, can_manage_order
+from apps.core.audit import audit
 from apps.accounts.models import UserRoleAssignment
 from .models import Order, OrderItem, OrderItemApprover, OrderAttachment, OrderItemAcknowledgment
 from .filters import filter_orders, prefix_counts
@@ -50,9 +51,23 @@ class OrderViewSet(viewsets.ModelViewSet):
         return [IsAuthenticated(), CanCreateOrder()]
 
     def destroy(self, request, *args, **kwargs):
-        if not request.user.is_super_admin():
-            return Response({"detail": "Faqat super admin o'chira oladi"}, status=403)
-        return super().destroy(request, *args, **kwargs)
+        if not can_manage_order(request.user):
+            return Response(
+                {"detail": "Buyruqni faqat super admin yoki Buyruqlar bo'limi o'chira oladi"},
+                status=403,
+            )
+        order = self.get_object()
+        audit(
+            "order_deleted", request,
+            order_id=order.id, number=order.number, title=order.title,
+            created_tasks=order.items.filter(task__isnull=False).count(),
+        )
+        order.delete_with_files()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    def perform_update(self, serializer):
+        order = serializer.save()
+        audit("order_updated", self.request, order_id=order.id, number=order.number)
 
     def get_queryset(self):
         qs = self._visible_orders()

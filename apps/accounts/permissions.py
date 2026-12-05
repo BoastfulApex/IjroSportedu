@@ -95,6 +95,17 @@ class CanCreateOrder(BasePermission):
         ).exists()
 
 
+def can_manage_order(user):
+    """Buyruqni tahrirlash/o'chirish: super admin va Buyruqlar bo'limi (ORDER_CONTROL) xodimlari."""
+    if not (user and user.is_authenticated):
+        return False
+    if user.is_super_admin():
+        return True
+    return UserRoleAssignment.objects.filter(
+        user=user, is_active=True, department__dept_type="ORDER_CONTROL",
+    ).exists()
+
+
 class CanAssignCrossBranch(BasePermission):
     """Faqat TASK_CONTROL bo'lim xodimlari"""
     def has_permission(self, request, view):

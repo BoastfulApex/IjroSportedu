@@ -38,6 +38,16 @@ class Order(models.Model):
     def __str__(self):
         return f"№{self.number} — {self.title} ({self.date})"
 
+    def delete_with_files(self):
+        """Buyruqni ilova fayllari bilan birga o'chiradi.
+        Yaratilgan topshiriqlar saqlanib qoladi (OrderItem.task / Task.for_all_order_item — SET_NULL)."""
+        from django.db import transaction
+        files = [att.file for att in self.attachments.all() if att.file]
+        with transaction.atomic():
+            self.delete()
+        for f in files:
+            f.delete(save=False)
+
 
 class OrderItem(models.Model):
     """Buyruq bandi — ijro uchun (task yaratadi) yoki kelishish uchun."""
