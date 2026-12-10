@@ -9,7 +9,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('evaluations', '0005_remove_direction_structure'),
+        ('evaluations', '0006_remove_direction_structure'),
         ('organizations', '0004_alter_department_dept_type'),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
