@@ -18,9 +18,9 @@ class EvaluationCampaignAdmin(admin.ModelAdmin):
 
 @admin.register(NominationVoter)
 class NominationVoterAdmin(admin.ModelAdmin):
-    list_display = ["user", "nomination", "is_leader", "submitted_at"]
+    list_display = ["__str__", "department", "chair", "user", "is_leader", "submitted_at"]
     list_filter = ["nomination__campaign", "nomination", "is_leader"]
-    raw_id_fields = ["user"]
+    raw_id_fields = ["user", "submitted_by", "department", "chair"]
 
 
 @admin.register(EvaluationVote)

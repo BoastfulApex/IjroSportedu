@@ -63,10 +63,12 @@ class EvaluationCampaignViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
         )
         if can_view_all(user):
             return qs
+        my_campaigns = NominationVoter.objects.filter(NominationVoter.voter_filter(user)).values(
+            "nomination__campaign_id",
+        )
         return qs.filter(
-            Q(results_public=True)
-            | Q(status=EvaluationCampaign.Status.OPEN, nominations__voters__user=user)
-        ).distinct()
+            Q(results_public=True) | Q(status=EvaluationCampaign.Status.OPEN, id__in=my_campaigns)
+        )
 
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user)
@@ -126,12 +128,16 @@ class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
         active_roles = UserRoleAssignment.objects.filter(is_active=True).select_related(
             "department", "chair",
         ).order_by("-is_head", "id")
-        qs = NominationVoter.objects.select_related("nomination__campaign", "user").prefetch_related(
+        qs = NominationVoter.objects.select_related(
+            "nomination__campaign", "user", "department", "chair", "submitted_by",
+        ).prefetch_related(
             Prefetch("user__role_assignments", queryset=active_roles, to_attr="active_roles"),
             Prefetch("votes", queryset=EvaluationVote.objects.select_related("candidate")),
         )
         if self.action in ("my", "submit"):
-            return qs.filter(user=user, nomination__campaign__status=EvaluationCampaign.Status.OPEN)
+            return qs.filter(
+                NominationVoter.voter_filter(user), nomination__campaign__status=EvaluationCampaign.Status.OPEN,
+            )
         if can_view_all(user):
             return qs
         return qs.none()
@@ -142,16 +148,40 @@ class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
         return Response(serializer.save(), status=status.HTTP_201_CREATED)
 
     def update(self, request, *args, **kwargs):
-        """Faqat rahbariyat belgisini o'zgartirish; ovoz bergan bo'lsa ballari qayta hisoblanadi."""
-        voter = self.get_object()
-        is_leader = request.data.get("is_leader", voter.is_leader) in (True, "true", "1", 1)
-        services.add_voters(voter.nomination, [voter.user], is_leader)
+        """Mezon, mas'ul shaxs (bo'lim/kafedra uchun) va rahbariyat belgisi; ballar kerak bo'lsa qayta hisoblanadi."""
+        kwargs["partial"] = True
+        super().update(request, *args, **kwargs)
         return Response(self.get_serializer(self.get_object()).data)
 
     def perform_destroy(self, instance):
         if instance.votes.exists():
-            raise ValidationError({"detail": "Bu foydalanuvchi ovoz bergan — olib tashlab bo'lmaydi"})
+            raise ValidationError({"detail": "Bu ovoz beruvchi ovoz bergan — olib tashlab bo'lmaydi"})
         instance.delete()
+
+    @action(detail=False, methods=["post"], url_path="import-criteria", parser_classes=[MultiPartParser, FormParser])
+    def import_criteria(self, request):
+        """Excel: "Bo'lim / Kafedra" | "Mezon". Nominatsiyada yo'q bo'lim/kafedra — ovoz beruvchi qilib qo'shiladi."""
+        nomination = get_object_or_404(Nomination, pk=request.data.get("nomination") or 0)
+        file = request.FILES.get("file")
+        if not file:
+            return Response({"detail": "Fayl talab qilinadi"}, status=status.HTTP_400_BAD_REQUEST)
+        if not file.name.lower().endswith(".xlsx"):
+            return Response({"detail": "Faqat .xlsx fayl qabul qilinadi (Excel'da \"Saqlash\" → .xlsx)"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        error = validate_upload(file, kind="excel")
+        if error:
+            return Response({"detail": error}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            rows = candidate_import.parse_criteria_rows(candidate_import.read_excel(file))
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception:  # noqa: BLE001 — buzilgan fayl openpyxl'da turli xato beradi
+            return Response({"detail": "Faylni o'qib bo'lmadi — Excel (.xlsx) ekanini tekshiring"},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not rows:
+            return Response({"detail": "Faylda mezon topilmadi. Ustunlar: \"Bo'lim / Kafedra\" va \"Mezon\""},
+                            status=status.HTTP_400_BAD_REQUEST)
+        return Response(services.import_criteria(nomination, rows))
 
     @action(detail=False, methods=["get"])
     def my(self, request):
@@ -182,7 +212,7 @@ class EvaluationCandidateViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
         qs = EvaluationCandidate.objects.annotate(votes_count=Count("votes"))
         if can_view_all(user):
             return qs
-        voter_in = NominationVoter.objects.filter(user=user, nomination=OuterRef("nomination"))
+        voter_in = NominationVoter.objects.filter(NominationVoter.voter_filter(user), nomination=OuterRef("nomination"))
         return qs.filter(Exists(voter_in), nomination__campaign__status=EvaluationCampaign.Status.OPEN)
 
     def perform_destroy(self, instance):

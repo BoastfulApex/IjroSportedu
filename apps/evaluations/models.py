@@ -14,6 +14,7 @@ Natija — ballar yig'indisi.
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.db import models
+from django.db.models import Q
 
 MAX_PLACES = 10
 
@@ -102,16 +103,34 @@ class Nomination(models.Model):
 
 
 class NominationVoter(models.Model):
-    """Nominatsiyada ovoz beruvchi — platforma foydalanuvchisi. Rahbariyat (is_leader) o'z ballari bilan."""
+    """Nominatsiyada ovoz beruvchi.
+    - Bo'lim / kafedra nomidan (department yoki chair): ovozni `user` (mas'ul shaxs) beradi, u bo'sh bo'lsa —
+      bo'lim boshlig'i / kafedra mudiri. Har biri o'z mezoni (`criteria`) bo'yicha ovoz beradi.
+    - Shaxsan (department=chair=None): ovozni `user` beradi (masalan rahbariyat a'zosi).
+    Rahbariyat (is_leader) nominatsiyaning alohida ballari bilan."""
 
     nomination = models.ForeignKey(
         Nomination, on_delete=models.CASCADE, related_name="voters", verbose_name="Nominatsiya",
     )
-    user = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE,
-        related_name="nomination_votes", verbose_name="Foydalanuvchi",
+    department = models.ForeignKey(
+        "organizations.Department", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="nomination_voters", verbose_name="Bo'lim",
     )
+    chair = models.ForeignKey(
+        "organizations.Chair", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="nomination_voters", verbose_name="Kafedra",
+    )
+    # Shaxsiy ovoz beruvchi yoki bo'lim/kafedraning mas'ul shaxsi (bo'sh — boshliq / mudir)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True, blank=True,
+        related_name="nomination_votes", verbose_name="Foydalanuvchi / mas'ul shaxs",
+    )
+    criteria = models.TextField("Mezon", blank=True)
     is_leader = models.BooleanField("Rahbariyat", default=False, db_index=True)
+    submitted_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name="submitted_nomination_votes", verbose_name="Ovoz bergan",
+    )
     submitted_at = models.DateTimeField("Ovoz berilgan vaqt", null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -119,17 +138,60 @@ class NominationVoter(models.Model):
     class Meta:
         verbose_name = "Ovoz beruvchi"
         verbose_name_plural = "Ovoz beruvchilar"
-        ordering = ["nomination", "-is_leader", "user__last_name", "user__first_name"]
+        ordering = ["nomination", "-is_leader", "department__name", "chair__name", "user__last_name"]
         constraints = [
-            models.UniqueConstraint(fields=["nomination", "user"], name="unique_nomination_voter"),
+            models.UniqueConstraint(
+                fields=["nomination", "department"], condition=Q(department__isnull=False),
+                name="unique_nomination_department_voter",
+            ),
+            models.UniqueConstraint(
+                fields=["nomination", "chair"], condition=Q(chair__isnull=False),
+                name="unique_nomination_chair_voter",
+            ),
+            models.UniqueConstraint(
+                fields=["nomination", "user"], condition=Q(department__isnull=True, chair__isnull=True),
+                name="unique_nomination_personal_voter",
+            ),
         ]
 
     def __str__(self):
-        return f"{self.nomination} — {self.user}"
+        return f"{self.nomination} — {self.label}"
 
     @property
     def is_submitted(self):
         return self.submitted_at is not None
+
+    @property
+    def is_unit(self):
+        return self.department_id is not None or self.chair_id is not None
+
+    @property
+    def label(self):
+        if self.department_id:
+            return self.department.name
+        if self.chair_id:
+            return self.chair.name
+        return self.user.full_name if self.user_id else "—"
+
+    @staticmethod
+    def _head_unit_ids(user, field):
+        from apps.accounts.models import UserRoleAssignment
+
+        head_roles = {"department": UserRoleAssignment.Role.DEPT_HEAD, "chair": UserRoleAssignment.Role.CHAIR_HEAD}
+        return list(
+            user.role_assignments.filter(is_active=True).exclude(**{field: None})
+            .filter(Q(role=head_roles[field]) | Q(is_head=True))
+            .values_list(f"{field}_id", flat=True)
+        )
+
+    @classmethod
+    def voter_filter(cls, user):
+        """Foydalanuvchi ovoz bera oladigan qatorlar: o'zi (shaxsan yoki mas'ul shaxs) yoki boshlig'i bo'lgan
+        bo'lim/kafedra (mas'ul shaxs belgilanmagan bo'lsa)."""
+        return Q(user=user) | Q(user__isnull=True) & (
+            Q(department_id__in=cls._head_unit_ids(user, "department"))
+            | Q(chair_id__in=cls._head_unit_ids(user, "chair"))
+        )
 
 
 class EvaluationCandidate(models.Model):

@@ -91,34 +91,73 @@ class NominationTests(TestCase):
         self.assertEqual(EvaluationCandidate.objects.filter(nomination=self.nom).count(), 6)
         self.assertTrue(EvaluationCandidate.objects.filter(user=self.teacher, source="USER").exists())
 
-    def test_add_voters_by_users_units_and_leaders(self):
+    def test_add_unit_voters_users_and_leaders(self):
         api = self.as_user(self.admin)
         r = api.post("/api/evaluations/voters/", {
-            "nomination": self.nom.id, "departments": [self.kadr.id, self.devon.id], "heads_only": True,
+            "nomination": self.nom.id, "departments": [self.kadr.id, self.devon.id], "chairs": [self.chair.id],
         }, format="json")
-        self.assertEqual(r.data["created"], 2)  # faqat boshliqlar
+        self.assertEqual(r.data["created"], 3)  # bo'lim / kafedra nomidan
         r = api.post("/api/evaluations/voters/", {
-            "nomination": self.nom.id, "departments": [self.devon.id], "heads_only": False}, format="json")
-        self.assertEqual((r.data["created"], r.data["skipped"]), (3, 1))
+            "nomination": self.nom.id, "departments": [self.devon.id]}, format="json")
+        self.assertEqual((r.data["created"], r.data["skipped"]), (0, 1))
         r = api.post("/api/evaluations/voters/", {
             "nomination": self.nom.id, "users": [self.rector.id], "is_leader": True}, format="json")
         self.assertEqual(r.data["created"], 1)
         self.assertTrue(NominationVoter.objects.get(user=self.rector).is_leader)
-        self.assertEqual(NominationVoter.objects.filter(nomination=self.nom).count(), 6)
-        listed = {v["email"]: v for v in api.get(f"/api/evaluations/voters/?nomination={self.nom.id}").data}
-        self.assertEqual(len(listed), 6)
-        self.assertIn("Kadrlar bo'limi", listed["kadr@test.uz"]["position"])
+        r = api.post("/api/evaluations/voters/", {
+            "nomination": self.nom.id, "departments": [self.kadr.id], "is_leader": True}, format="json")
+        self.assertEqual(r.status_code, 400)  # rahbariyat faqat foydalanuvchi
+
+        listed = {v["label"]: v for v in api.get(f"/api/evaluations/voters/?nomination={self.nom.id}").data}
+        self.assertEqual(set(listed), {"Kadrlar bo'limi", "Devonxona", "Sport kafedrasi", self.rector.full_name})
+        self.assertEqual(listed["Devonxona"]["kind"], "DEPARTMENT")
+        # Mezon va mas'ul shaxs
+        devon = listed["Devonxona"]["id"]
+        r = api.patch(f"/api/evaluations/voters/{devon}/",
+                      {"criteria": "Hujjat aylanishi tezligi", "user": self.staff[0].id}, format="json")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual((r.data["criteria"], r.data["user_name"]), ("Hujjat aylanishi tezligi", self.staff[0].full_name))
         # Rahbariyatdan oddiyga o'tkazish
-        r = api.patch(f"/api/evaluations/voters/{listed['rektor@test.uz']['id']}/", {"is_leader": False}, format="json")
+        r = api.patch(f"/api/evaluations/voters/{listed[self.rector.full_name]['id']}/", {"is_leader": False},
+                      format="json")
         self.assertFalse(r.data["is_leader"])
         options = api.get("/api/evaluations/campaigns/options/").data
         self.assertEqual(len(options["departments"]), 2)
         self.assertEqual([b["name"] for b in options["branches"]], ["Filial"])
 
+    def test_unit_voter_who_votes(self):
+        voter = NominationVoter.objects.create(nomination=self.nom, department=self.devon, criteria="Mezon matni")
+        EvaluationCandidate.objects.create(nomination=self.nom, full_name="A")
+        # Mas'ul shaxs yo'q — bo'lim boshlig'i (is_head) ovoz beradi
+        my = self.as_user(self.devon_head).get("/api/evaluations/voters/my/").data
+        self.assertEqual([(m["voter_label"], m["criteria"]) for m in my], [("Devonxona", "Mezon matni")])
+        self.assertEqual(self.as_user(self.staff[0]).get("/api/evaluations/voters/my/").data, [])
+        # Mas'ul shaxs belgilansa — faqat u
+        voter.user = self.staff[0]
+        voter.save()
+        self.assertEqual(self.as_user(self.devon_head).get("/api/evaluations/voters/my/").data, [])
+        self.assertEqual(len(self.as_user(self.staff[0]).get("/api/evaluations/voters/my/").data), 1)
+
+    def test_import_criteria_excel(self):
+        NominationVoter.objects.create(nomination=self.nom, department=self.kadr)
+        file = xlsx([
+            ["№", "Bo'lim / Kafedra", "Mezon"],
+            [1, "Kadrlar bo‘limi", "Kadrlar bilan ishlash"],
+            [2, "Sport kafedrasi", "Ilmiy maqolalar\nva sport natijalari"],
+            [3, "Mavjud emas", "x"],
+        ])
+        r = self.as_user(self.admin).post("/api/evaluations/voters/import-criteria/",
+                                          {"nomination": self.nom.id, "file": file}, format="multipart")
+        self.assertEqual(r.status_code, 200, r.data)
+        self.assertEqual((r.data["updated"], r.data["created"], r.data["not_found"]), (1, 1, ["Mavjud emas"]))
+        self.assertEqual(NominationVoter.objects.get(department=self.kadr).criteria, "Kadrlar bilan ishlash")
+        self.assertEqual(NominationVoter.objects.get(chair=self.chair).criteria,
+                         "Ilmiy maqolalar\nva sport natijalari")
+
     def _setup_vote(self):
         cands = [EvaluationCandidate.objects.create(nomination=self.nom, full_name=n) for n in ("A", "B", "C", "D")]
         own = EvaluationCandidate.objects.create(nomination=self.nom, full_name="Kadrlar", department=self.kadr)
-        voter = NominationVoter.objects.create(nomination=self.nom, user=self.kadr_head)
+        voter = NominationVoter.objects.create(nomination=self.nom, department=self.kadr)
         leader = NominationVoter.objects.create(nomination=self.nom, user=self.rector, is_leader=True)
         return cands, own, voter, leader
 

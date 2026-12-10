@@ -94,6 +94,44 @@ def parse_rows(rows):
     return parsed
 
 
+CRITERIA_UNIT_KEYS = ("bo'lim", "kafedra", "bo'linma", "baholovchi", "tashkilot", "nomi")
+CRITERIA_TEXT_KEYS = ("mezon", "kriteriy", "talab")
+
+
+def parse_criteria_rows(rows):
+    """Qatorlar → [{"unit": bo'lim/kafedra nomi, "criteria": mezon matni}].
+    Sarlavha: "Bo'lim / Kafedra" va "Mezon" ustunlari; sarlavhasiz — A: nomi, B: mezon (birinchi ustun № bo'lsa o'tkaziladi)."""
+    unit_col = text_col = None
+    start = 0
+    for index, row in enumerate(rows[:HEADER_SCAN_ROWS]):
+        cells = [_norm(c) for c in (row or ())]
+        u = next((i for i, c in enumerate(cells) if c and any(k in c for k in CRITERIA_UNIT_KEYS)), None)
+        t = next((i for i, c in enumerate(cells) if c and any(k in c for k in CRITERIA_TEXT_KEYS)), None)
+        if u is not None and t is not None and u != t:
+            unit_col, text_col, start = u, t, index + 1
+            break
+    parsed = []
+    for row in rows[start:]:
+        row = list(row or ())
+        if not any(c not in (None, "") for c in row):
+            continue
+        if unit_col is None:
+            if row and isinstance(row[0], (int, float)):
+                row = row[1:]
+            row += [None] * 2
+            unit, text = row[0], row[1]
+        else:
+            unit = row[unit_col] if unit_col < len(row) else None
+            text = row[text_col] if text_col < len(row) else None
+        unit = _clean(unit)
+        # Mezon ko'p qatorli bo'lishi mumkin — qator ajratgichlar saqlanadi
+        text = "\n".join(" ".join(line.split()) for line in str(text or "").splitlines()).strip()[:5000]
+        if len(unit) < 2 or not text:
+            continue
+        parsed.append({"unit": unit, "criteria": text})
+    return parsed
+
+
 def read_excel(file):
     import openpyxl
 

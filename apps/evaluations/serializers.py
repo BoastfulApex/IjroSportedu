@@ -90,18 +90,29 @@ class NominationSerializer(serializers.ModelSerializer):
 # ── Ovoz beruvchilar ─────────────────────────────────────────────────────────
 
 class NominationVoterSerializer(serializers.ModelSerializer):
-    full_name = serializers.CharField(source="user.full_name", read_only=True)
-    email = serializers.CharField(source="user.email", read_only=True)
+    """Ovoz beruvchi: bo'lim / kafedra (mas'ul shaxs yoki boshlig'i ovoz beradi) yoki shaxsan foydalanuvchi."""
+    kind = serializers.SerializerMethodField()
+    label = serializers.CharField(read_only=True)
+    user_name = serializers.SerializerMethodField()
     position = serializers.SerializerMethodField()
+    submitted_by_name = serializers.CharField(source="submitted_by.full_name", read_only=True, default="")
     is_submitted = serializers.BooleanField(read_only=True)
 
     class Meta:
         model = NominationVoter
-        fields = ["id", "nomination", "user", "full_name", "email", "position", "is_leader",
-                  "is_submitted", "submitted_at"]
-        read_only_fields = ["nomination", "user", "submitted_at"]
+        fields = ["id", "nomination", "kind", "department", "chair", "label", "user", "user_name", "position",
+                  "criteria", "is_leader", "is_submitted", "submitted_at", "submitted_by_name"]
+        read_only_fields = ["nomination", "department", "chair", "submitted_at"]
+
+    def get_kind(self, obj):
+        return "DEPARTMENT" if obj.department_id else "CHAIR" if obj.chair_id else "USER"
+
+    def get_user_name(self, obj):
+        return obj.user.full_name if obj.user_id else ""
 
     def get_position(self, obj):
+        if not obj.user_id:
+            return ""
         roles = getattr(obj.user, "active_roles", None)
         role = roles[0] if roles else None
         if role is None:
@@ -110,14 +121,32 @@ class NominationVoterSerializer(serializers.ModelSerializer):
         title = role.custom_role_name or role.get_role_display()
         return f"{title}, {unit.name}" if unit else title
 
+    def validate_criteria(self, value):
+        return (value or "").strip()[:5000]
+
+    def validate(self, attrs):
+        instance = self.instance
+        if instance and "user" in attrs:
+            if not instance.is_unit:
+                raise serializers.ValidationError({"detail": "Shaxsiy ovoz beruvchining foydalanuvchisini o'zgartirib bo'lmaydi"})
+            if attrs["user"] is not None and not attrs["user"].is_active:
+                raise serializers.ValidationError({"detail": "Foydalanuvchi faol emas"})
+        return attrs
+
+    def update(self, instance, validated_data):
+        is_leader = validated_data.pop("is_leader", None)
+        instance = super().update(instance, validated_data)
+        if is_leader is not None:
+            services.set_leader(instance, is_leader)
+        return instance
+
 
 class AddVotersSerializer(serializers.Serializer):
-    """Ovoz beruvchilarni qo'shish: tanlangan foydalanuvchilar va/yoki bo'lim/kafedra xodimlari."""
+    """Ovoz beruvchilarni qo'shish: bo'lim / kafedralar (o'z nomidan) va/yoki shaxsan foydalanuvchilar."""
     nomination = serializers.PrimaryKeyRelatedField(queryset=Nomination.objects.all())
     users = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     departments = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
     chairs = serializers.ListField(child=serializers.IntegerField(), required=False, default=list)
-    heads_only = serializers.BooleanField(required=False, default=True)
     is_leader = serializers.BooleanField(required=False, default=False)
 
     def validate(self, attrs):
@@ -129,13 +158,19 @@ class AddVotersSerializer(serializers.Serializer):
 
     def save(self, **kwargs):
         data = self.validated_data
-        users = list(services.active_users(data["users"]))
+        result = {"created": 0, "updated": 0, "skipped": 0}
         if data["departments"] or data["chairs"]:
-            users += list(services.unit_users(data["departments"], data["chairs"], data["heads_only"]))
-        unique = list({u.id: u for u in users}.values())
-        if not unique:
-            raise serializers.ValidationError({"detail": "Tanlanganlarda faol foydalanuvchi topilmadi"})
-        return services.add_voters(data["nomination"], unique, data["is_leader"])
+            unit = services.add_unit_voters(data["nomination"], data["departments"], data["chairs"])
+            for key in result:
+                result[key] += unit[key]
+        if data["users"]:
+            users = list(services.active_users(data["users"]))
+            if not users and not (data["departments"] or data["chairs"]):
+                raise serializers.ValidationError({"detail": "Tanlanganlarda faol foydalanuvchi topilmadi"})
+            personal = services.add_voters(data["nomination"], users, data["is_leader"])
+            for key in result:
+                result[key] += personal[key]
+        return result
 
 
 # ── Nomzodlar ────────────────────────────────────────────────────────────────
@@ -194,6 +229,7 @@ class MyNominationSerializer(serializers.ModelSerializer):
     nomination_id = serializers.IntegerField(source="nomination.id", read_only=True)
     nomination_name = serializers.CharField(source="nomination.name", read_only=True)
     description = serializers.CharField(source="nomination.description", read_only=True)
+    voter_label = serializers.SerializerMethodField()
     places = serializers.IntegerField(source="nomination.places", read_only=True)
     place_points = serializers.SerializerMethodField()
     is_submitted = serializers.BooleanField(read_only=True)
@@ -202,9 +238,13 @@ class MyNominationSerializer(serializers.ModelSerializer):
     class Meta:
         model = NominationVoter
         fields = [
-            "id", "campaign", "nomination_id", "nomination_name", "description", "places", "place_points",
-            "is_leader", "is_submitted", "submitted_at", "votes",
+            "id", "campaign", "nomination_id", "nomination_name", "description", "voter_label", "criteria",
+            "places", "place_points", "is_leader", "is_submitted", "submitted_at", "votes",
         ]
+
+    def get_voter_label(self, obj):
+        """Bo'lim / kafedra nomidan bo'lsa — uning nomi, shaxsan bo'lsa — bo'sh."""
+        return obj.label if obj.is_unit else ""
 
     def get_place_points(self, obj):
         n = obj.nomination
@@ -239,7 +279,7 @@ class SubmitVotesSerializer(serializers.Serializer):
             raise serializers.ValidationError({"detail": "Bitta nomzodni bir nechta o'ringa qo'yib bo'lmaydi"})
         if any(c.user_id == user.id for c in chosen):
             raise serializers.ValidationError({"detail": "O'zingizga ovoz bera olmaysiz"})
-        dept_ids, chair_ids = services.user_unit_ids(user)
+        dept_ids, chair_ids = services.own_unit_ids(voter, user)
         if any((c.department_id in dept_ids) or (c.chair_id in chair_ids) for c in chosen):
             raise serializers.ValidationError({"detail": "O'z bo'limingiz / kafedrangizga ovoz bera olmaysiz"})
 
@@ -256,5 +296,5 @@ class SubmitVotesSerializer(serializers.Serializer):
 
     def save(self, **kwargs):
         voter = self.context["voter"]
-        services.submit_votes(voter, self.validated_data["votes"])
+        services.submit_votes(voter, self.context["request"].user, self.validated_data["votes"])
         return voter

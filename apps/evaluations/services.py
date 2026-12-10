@@ -4,18 +4,19 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.accounts.models import User, UserRoleAssignment
-from apps.organizations.models import Organization
+from apps.organizations.models import Chair, Department, Organization
 
-from .candidates import unit_roles
 from .models import EvaluationVote, NominationVoter
+
+PERSONAL = Q(department__isnull=True, chair__isnull=True)
 
 
 def results(nomination):
     """Ballar yig'indisi bo'yicha reyting. Teng ballda — ko'proq 1-o'rin, so'ng 2-, 3-o'rin va h.k."""
     votes = (
         EvaluationVote.objects.filter(voter__nomination=nomination)
-        .select_related("candidate", "voter__user")
-        .order_by("place", "voter__user__last_name")
+        .select_related("candidate", "voter__user", "voter__department", "voter__chair")
+        .order_by("place", "voter__department__name", "voter__chair__name", "voter__user__last_name")
     )
     table = {}
     for vote in votes:
@@ -38,7 +39,7 @@ def results(nomination):
         if 1 <= vote.place <= nomination.places:
             row["places"][vote.place - 1] += 1
         row["votes"].append({
-            "voter_name": vote.voter.user.full_name,
+            "voter_name": vote.voter.label,
             "is_leader": vote.voter.is_leader,
             "place": vote.place,
             "points": vote.points,
@@ -57,13 +58,14 @@ def results(nomination):
 
 
 @transaction.atomic
-def submit_votes(voter, votes):
+def submit_votes(voter, user, votes):
     """votes: [{"place": int, "candidate": EvaluationCandidate}] — oldingi ovozlarni almashtiradi."""
     voter.votes.all().delete()
     for vote in votes:
         EvaluationVote.objects.create(voter=voter, place=vote["place"], candidate=vote["candidate"])
+    voter.submitted_by = user
     voter.submitted_at = timezone.now()
-    voter.save(update_fields=["submitted_at", "updated_at"])
+    voter.save(update_fields=["submitted_by", "submitted_at", "updated_at"])
 
 
 @transaction.atomic
@@ -78,9 +80,9 @@ def recalc_points(nomination):
 
 @transaction.atomic
 def add_voters(nomination, users, is_leader=False):
-    """Foydalanuvchilarni ovoz beruvchi qilib qo'shadi. Bor bo'lsa — rahbariyat belgisi yangilanadi
+    """Foydalanuvchilarni shaxsiy ovoz beruvchi qilib qo'shadi. Bor bo'lsa — rahbariyat belgisi yangilanadi
     (ovoz bergan bo'lsa ballari qayta hisoblanadi). Natija: {"created", "updated", "skipped"}."""
-    existing = {v.user_id: v for v in NominationVoter.objects.filter(nomination=nomination)}
+    existing = {v.user_id: v for v in NominationVoter.objects.filter(PERSONAL, nomination=nomination)}
     created = updated = skipped = 0
     for user in users:
         voter = existing.get(user.id)
@@ -98,14 +100,81 @@ def add_voters(nomination, users, is_leader=False):
     return {"created": created, "updated": updated, "skipped": skipped}
 
 
+def set_leader(voter, is_leader):
+    if voter.is_leader == is_leader:
+        return
+    voter.is_leader = is_leader
+    voter.save(update_fields=["is_leader", "updated_at"])
+    for vote in voter.votes.all():
+        vote.save()
+
+
+@transaction.atomic
+def add_unit_voters(nomination, department_ids, chair_ids):
+    """Bo'lim / kafedralarni ovoz beruvchi qilib qo'shadi (borlari o'tkaziladi)."""
+    have_dept = set(NominationVoter.objects.filter(nomination=nomination, department__isnull=False)
+                    .values_list("department_id", flat=True))
+    have_chair = set(NominationVoter.objects.filter(nomination=nomination, chair__isnull=False)
+                     .values_list("chair_id", flat=True))
+    created = skipped = 0
+    for dept in Department.objects.filter(id__in=department_ids, is_active=True):
+        if dept.id in have_dept:
+            skipped += 1
+            continue
+        NominationVoter.objects.create(nomination=nomination, department=dept)
+        created += 1
+    for chair in Chair.objects.filter(id__in=chair_ids, is_active=True):
+        if chair.id in have_chair:
+            skipped += 1
+            continue
+        NominationVoter.objects.create(nomination=nomination, chair=chair)
+        created += 1
+    return {"created": created, "updated": 0, "skipped": skipped}
+
+
+def _norm_name(value):
+    return " ".join(str(value or "").replace("ʻ", "'").replace("ʼ", "'").replace("‘", "'").replace("’", "'")
+                    .lower().split())
+
+
+@transaction.atomic
+def import_criteria(nomination, rows):
+    """rows: [{"unit": nom, "criteria": matn}] — bo'lim/kafedra nomi bo'yicha mezonni yozadi.
+    Nominatsiyada yo'q bo'lsa, lekin platformada shunday bo'lim/kafedra bo'lsa — ovoz beruvchi qilib qo'shiladi."""
+    from .candidates import platform_options
+
+    voters = {}
+    for voter in NominationVoter.objects.filter(nomination=nomination).select_related("department", "chair"):
+        if voter.is_unit:
+            voters[_norm_name(voter.label)] = voter
+    options = platform_options()
+    departments = {_norm_name(d["name"]): d["id"] for d in options["departments"]}
+    chairs = {_norm_name(c["name"]): c["id"] for c in options["chairs"]}
+
+    updated = created = 0
+    not_found = []
+    for row in rows:
+        key = _norm_name(row["unit"])
+        voter = voters.get(key)
+        if voter is None:
+            if key in departments:
+                voter = NominationVoter.objects.create(nomination=nomination, department_id=departments[key])
+            elif key in chairs:
+                voter = NominationVoter.objects.create(nomination=nomination, chair_id=chairs[key])
+            else:
+                not_found.append(row["unit"])
+                continue
+            voters[key] = voter
+            created += 1
+        else:
+            updated += 1
+        voter.criteria = row["criteria"]
+        voter.save(update_fields=["criteria", "updated_at"])
+    return {"updated": updated, "created": created, "not_found": not_found}
+
+
 def active_users(ids):
     return User.objects.filter(id__in=ids, is_active=True, is_archived=False)
-
-
-def unit_users(department_ids, chair_ids, heads_only):
-    """Bo'lim / kafedralar xodimlari (heads_only — faqat boshliq / mudirlar)."""
-    user_ids = unit_roles(department_ids, chair_ids, heads_only).values_list("user_id", flat=True)
-    return active_users(user_ids)
 
 
 def leader_options():
@@ -132,8 +201,11 @@ def leader_options():
     return list(options.values())
 
 
-def user_unit_ids(user):
-    """Foydalanuvchi biriktirilgan bo'lim va kafedralar (o'z bo'limiga ovoz bermaslik uchun)."""
+def own_unit_ids(voter, user):
+    """O'ziga ovoz berib bo'lmaydigan bo'lim va kafedralar: bo'lim/kafedra nomidan — o'sha birlik,
+    shaxsan — foydalanuvchi biriktirilgan bo'lim/kafedralar."""
+    if voter.is_unit:
+        return ({voter.department_id} - {None}, {voter.chair_id} - {None})
     roles = user.role_assignments.filter(is_active=True)
     return (
         set(roles.exclude(department=None).values_list("department_id", flat=True)),
