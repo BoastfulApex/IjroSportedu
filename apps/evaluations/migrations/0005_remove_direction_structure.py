@@ -3,8 +3,10 @@ Eski baholash ma'lumotlari (davrlar, baholovchilar, nomzodlar, ovozlar) o'chiril
 from django.db import migrations
 
 
-def wipe_campaigns(apps, schema_editor):
-    apps.get_model("evaluations", "EvaluationCampaign").objects.all().delete()
+def wipe_evaluations(apps, schema_editor):
+    # Jadvallar o'chirilishidan OLDIN (keyin — eski bog'lanishlar bilan xato beradi)
+    for name in ("EvaluationVote", "EvaluationCandidate", "Evaluator", "EvaluationCampaign"):
+        apps.get_model("evaluations", name).objects.all().delete()
 
 
 class Migration(migrations.Migration):
@@ -14,10 +16,10 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunPython(wipe_evaluations, migrations.RunPython.noop),
         migrations.DeleteModel(name="EvaluationVote"),
         migrations.DeleteModel(name="EvaluationCandidate"),
         migrations.DeleteModel(name="Evaluator"),
-        migrations.RunPython(wipe_campaigns, migrations.RunPython.noop),
         migrations.RemoveField(model_name="evaluationcampaign", name="directions"),
         migrations.RemoveField(model_name="evaluationcampaign", name="leader_points"),
         migrations.RemoveField(model_name="evaluationcampaign", name="leader_criteria"),
