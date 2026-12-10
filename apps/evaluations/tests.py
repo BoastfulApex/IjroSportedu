@@ -341,3 +341,170 @@ class EvaluationTests(TestCase):
         self.assertEqual((rows[0]["points"], rows[0]["leader_points"]), (30, 20))
         # ovoz bergan rahbarni olib tashlab bo'lmaydi
         self.assertEqual(self.client.patch(url, {"leaders": []}, format="json").status_code, 400)
+
+    # ── Filiallar, kafedralar, nominatsiyalar ───────────────────
+
+    def test_branch_candidates_only_from_system(self):
+        self.client.force_authenticate(self.admin)
+        url = f"/api/evaluations/campaigns/{self.campaign.id}/"
+        resp = self.client.patch(url, {"directions": ["DEPARTMENT", "STAFF", "TEACHER", "BRANCH"]}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)
+        names = list(EvaluationCandidate.objects.filter(campaign=self.campaign, direction="BRANCH")
+                     .values_list("full_name", flat=True))
+        self.assertEqual(names, ["Filial"])
+        resp = self.client.post("/api/evaluations/candidates/", {
+            "campaign": self.campaign.id, "direction": "BRANCH", "full_name": "Boshqa filial",
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/evaluations/candidates/import-excel/", {
+            "campaign": self.campaign.id, "direction": "BRANCH", "file": xlsx([["F.I.Sh."], ["Boshqa filial"]]),
+        }, format="multipart")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_chair_evaluator(self):
+        chair = Chair.objects.get(name="Sport kafedrasi")
+        head = User.objects.create_user(email="mudir@test.uz", password="Parol-12345", first_name="Mudir",
+                                        last_name="T", is_active=True)
+        UserRoleAssignment.objects.create(user=head, role=Role.CHAIR_HEAD, organization=self.org, chair=chair)
+        add_candidates(self.campaign, "DEPARTMENT", system_candidates("DEPARTMENT"))
+
+        self.client.force_authenticate(self.admin)
+        # bo'lim ham, kafedra ham bo'lmasa — xato
+        resp = self.client.post("/api/evaluations/evaluators/", {
+            "campaign": self.campaign.id, "direction": "DEPARTMENT", "criteria": "Hujjatlar",
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+        resp = self.client.post("/api/evaluations/evaluators/add-chairs/", {
+            "campaign": self.campaign.id, "direction": "DEPARTMENT", "criteria": "Hujjatlar",
+        }, format="json")
+        self.assertEqual(resp.data, {"created": 1, "skipped": 0})
+        ev = Evaluator.objects.get(campaign=self.campaign, chair=chair)
+        self.assertEqual(ev.kind, "CHAIR")
+        listed = self.client.get(f"/api/evaluations/evaluators/?campaign={self.campaign.id}").data
+        row = next(e for e in listed if e["id"] == ev.id)
+        self.assertEqual((row["department_name"], row["voters"]), ("Sport kafedrasi", [head.full_name]))
+        # takroriy qo'shilmaydi
+        resp = self.client.post("/api/evaluations/evaluators/add-chairs/", {
+            "campaign": self.campaign.id, "direction": "DEPARTMENT", "criteria": "Hujjatlar",
+        }, format="json")
+        self.assertEqual(resp.data, {"created": 0, "skipped": 1})
+
+        self.client.force_authenticate(head)
+        my = self.client.get("/api/evaluations/evaluators/my/").data
+        self.assertEqual([e["department_name"] for e in my], ["Sport kafedrasi"])
+        depts = list(EvaluationCandidate.objects.filter(campaign=self.campaign, direction="DEPARTMENT")[:3])
+        self.assertEqual(self._submit(head, ev, depts).status_code, 200)
+        # boshqa foydalanuvchi kafedra nomidan ovoz bera olmaydi
+        self.assertEqual(self._submit(self.kadr_head, ev, depts).status_code, 404)
+
+    def test_guess_gender(self):
+        from apps.evaluations.candidates import guess_gender
+
+        def g(first, last):
+            return guess_gender(User(first_name=first, last_name=last))
+        self.assertEqual(g("Dilnoza", "Karimova"), "F")
+        self.assertEqual(g("Aziz", "Karimov"), "M")
+        self.assertEqual(g("Гулнора", "Юсупова"), "F")
+        self.assertEqual(g("Шерзод", "Алиев"), "M")
+        self.assertEqual(g("Malika", "Tursun"), "F")
+        self.assertEqual(g("Musa", "Tursun"), None)
+        self.assertEqual(g("Bobur", "Tursun"), None)
+
+    def test_nominations(self):
+        def rename(u, first, last):
+            u.first_name, u.last_name = first, last
+            u.save(update_fields=["first_name", "last_name"])
+        rename(self.staff_users[0], "Aziz", "Karimov")
+        rename(self.staff_users[1], "Bobur", "Aliyev")
+        rename(self.staff_users[2], "Dilnoza", "Karimova")
+        rename(self.staff_users[3], "Malika", "Yusupova")
+        rename(self.teacher, "Sardor", "Rahimov")
+        rename(self.kadr_head, "Nodira", "Saidova")
+
+        self.client.force_authenticate(self.admin)
+        url = f"/api/evaluations/campaigns/{self.campaign.id}/"
+        directions = ["DEPARTMENT", "STAFF", "TEACHER", "MALE", "FEMALE"]
+        criteria = {"DEPARTMENT": "Hissa", "STAFF": "Hissa", "TEACHER": "Hissa"}
+        resp = self.client.patch(url, {"directions": directions, "leaders": [self.rector.id],
+                                       "leader_criteria": criteria}, format="json")
+        self.assertEqual(resp.status_code, 200, resp.data)  # nominatsiyaga rahbariyat mezoni shart emas
+        for direction in ("MALE", "FEMALE"):
+            resp = self.client.post("/api/evaluations/candidates/import-system/",
+                                    {"campaign": self.campaign.id, "direction": direction}, format="json")
+            self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertGreater(resp.data["unknown"], 0)  # "T" familiyalilar aniqlanmadi
+        male = {c.user_id: c for c in EvaluationCandidate.objects.filter(campaign=self.campaign, direction="MALE")}
+        female = {c.user_id: c for c in EvaluationCandidate.objects.filter(campaign=self.campaign, direction="FEMALE")}
+        self.assertEqual(set(male), {self.staff_users[0].id, self.staff_users[1].id, self.teacher.id})
+        self.assertEqual(set(female), {self.staff_users[2].id, self.staff_users[3].id, self.kadr_head.id})
+        # nominatsiyaga bo'lim baholovchi qo'shilmaydi
+        resp = self.client.post("/api/evaluations/evaluators/", {
+            "campaign": self.campaign.id, "department": self.kadr.id, "direction": "MALE", "criteria": "x",
+        }, format="json")
+        self.assertEqual(resp.status_code, 400)
+
+        # oddiy xodim: birinchi kirganda ikkita shaxsiy byulleten
+        voter = self.staff_users[1]
+        self.client.force_authenticate(voter)
+        my = self.client.get("/api/evaluations/evaluators/my/").data
+        self.assertEqual(sorted(e["direction"] for e in my), ["FEMALE", "MALE"])
+        self.assertTrue(all(e["kind"] == "EMPLOYEE" and e["place_points"] == [10, 8, 5] for e in my))
+        self.client.get("/api/evaluations/evaluators/my/")  # qayta yaratilmaydi
+        self.assertEqual(Evaluator.objects.filter(responsible_user=voter).count(), 2)
+        ev_male = Evaluator.objects.get(responsible_user=voter, direction="MALE")
+        # o'ziga ovoz bera olmaydi
+        resp = self._submit(voter, ev_male, [male[voter.id], male[self.teacher.id], male[self.staff_users[0].id]])
+        self.assertEqual(resp.status_code, 400)
+        # 3 nafardan kam erkak nomzod — qo'lda qo'shiladi
+        extra = EvaluationCandidate.objects.create(campaign=self.campaign, direction="MALE", full_name="Qo'shimcha")
+        resp = self._submit(voter, ev_male, [male[self.teacher.id], male[self.staff_users[0].id], extra])
+        self.assertEqual(resp.status_code, 200, resp.data)
+
+        # bo'lim boshlig'i: bo'lim byulleteni + shaxsiy byulletenlar
+        self.client.force_authenticate(self.kadr_head)
+        kinds = sorted(e["kind"] for e in self.client.get("/api/evaluations/evaluators/my/").data)
+        self.assertEqual(kinds, ["DEPARTMENT", "EMPLOYEE", "EMPLOYEE"])
+        # filial xodimi qatnashmaydi; rahbar — rahbariyat byulleteni bilan
+        self.client.force_authenticate(self.branch_staff)
+        self.assertEqual(self.client.get("/api/evaluations/evaluators/my/").data, [])
+        self.client.force_authenticate(self.rector)
+        my = self.client.get("/api/evaluations/evaluators/my/").data
+        nominated = [e for e in my if e["direction"] in ("MALE", "FEMALE")]
+        self.assertTrue(len(nominated) == 2 and all(e["is_leader"] for e in nominated))
+        ev_leader = Evaluator.objects.get(responsible_user=self.rector, direction="MALE")
+        self._submit(self.rector, ev_leader, [male[self.teacher.id], extra, male[voter.id]])
+
+        # admin ro'yxati va natijalar: xodim byulletenlari nomma-nom ko'rinmaydi
+        self.client.force_authenticate(self.admin)
+        listed = self.client.get(f"/api/evaluations/evaluators/?campaign={self.campaign.id}").data
+        self.assertFalse(any(e["kind"] == "EMPLOYEE" for e in listed))
+        campaign = self.client.get(url).data
+        self.assertEqual(campaign["employees_voted"], 1)
+        self.assertEqual(campaign["employees_total"], 8)  # asosiy institut bo'lim + kafedra xodimlari
+        rows = self.client.get(f"/api/evaluations/campaigns/{self.campaign.id}/results/?direction=MALE").data
+        top = rows[0]
+        self.assertEqual((top["candidate_id"], top["points"], top["leader_points"], top["employee_votes"]),
+                         (male[self.teacher.id].id, 25, 15, 1))
+        self.assertEqual([v["department_name"] for v in top["votes"]], [f"Rahbariyat: {self.rector.full_name}"])
+
+    def test_leader_takes_over_employee_ballot(self):
+        """Xodim sifatida ovoz bergan foydalanuvchi keyin rahbariyatga qo'shilsa — ovozi rahbariyat balliga o'tadi."""
+        UserRoleAssignment.objects.create(user=self.rector, role=Role.EMPLOYEE, organization=self.org,
+                                          department=self.kadr)
+        self.campaign.directions = ["STAFF", "MALE"]
+        self.campaign.save()
+        add_candidates(self.campaign, "MALE", [
+            {"full_name": f"Nomzod {i}", "unit_name": "", "position": ""} for i in range(3)])
+        cands = list(EvaluationCandidate.objects.filter(campaign=self.campaign, direction="MALE"))
+        self.client.force_authenticate(self.rector)
+        self.client.get("/api/evaluations/evaluators/my/")
+        ev = Evaluator.objects.get(responsible_user=self.rector, direction="MALE")
+        self.assertEqual(self._submit(self.rector, ev, cands).status_code, 200)
+        # leader_options faqat bo'limsizlar — rektorni to'g'ridan sync orqali qo'shamiz
+        from apps.evaluations.services import sync_leaders
+        self.campaign.leader_criteria = {"STAFF": "Hissa"}
+        self.campaign.save()
+        sync_leaders(self.campaign, [self.rector.id])
+        ev.refresh_from_db()
+        self.assertEqual(ev.kind, "LEADER")
+        self.assertEqual(sorted(ev.votes.values_list("points", flat=True)), [8, 12, 15])

@@ -2,11 +2,14 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
-from apps.organizations.models import Department
+from apps.organizations.models import Chair, Department
 
 from . import candidates as candidate_import
 from . import services
-from .models import Direction, EvaluationCampaign, EvaluationCandidate, EvaluationVote, Evaluator, PLACE_POINTS
+from .models import (
+    NOMINATIONS, PLACE_POINTS, SYSTEM_ONLY, Direction, EvaluationCampaign, EvaluationCandidate, EvaluationVote,
+    Evaluator,
+)
 
 
 # ── Baholash davri ───────────────────────────────────────────────────────────
@@ -19,6 +22,9 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
     # Rahbariyat: yozishda — foydalanuvchi id lari, o'qishda — leaders_info
     leaders = serializers.ListField(child=serializers.IntegerField(), write_only=True, required=False)
     leaders_info = serializers.SerializerMethodField()
+    # Nominatsiyalar: ovoz bera oladigan xodimlar va ovoz berganlar soni
+    employees_total = serializers.SerializerMethodField()
+    employees_voted = serializers.IntegerField(read_only=True, default=0)
 
     class Meta:
         model = EvaluationCampaign
@@ -26,16 +32,25 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
             "id", "name", "year", "status", "status_display", "deadline", "directions", "results_public",
             "leaders", "leaders_info", "leader_points", "leader_criteria",
             "created_by_name", "created_at", "updated_at", "evaluators_count", "submitted_count",
+            "employees_total", "employees_voted",
         ]
         read_only_fields = ["created_at", "updated_at"]
 
     def get_leaders_info(self, obj):
         evaluators = getattr(obj, "leader_evaluators", None)
         if evaluators is None:
-            evaluators = obj.evaluators.filter(department=None).select_related("responsible_user")
+            evaluators = obj.evaluators.filter(kind=Evaluator.Kind.LEADER).select_related("responsible_user")
         users = {e.responsible_user_id: e.responsible_user for e in evaluators if e.responsible_user_id}
         return sorted(({"id": u.id, "full_name": u.full_name} for u in users.values()),
                       key=lambda x: x["full_name"])
+
+    def get_employees_total(self, obj):
+        if not services.nomination_directions(obj):
+            return 0
+        cache = self.context.setdefault("_employees_total", [])
+        if not cache:
+            cache.append(services.employees_count())
+        return cache[0]
 
     def validate_leaders(self, value):
         value = list(dict.fromkeys(value))
@@ -85,13 +100,15 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
                 )
 
         if self.instance:
-            current = set(self.instance.evaluators.filter(department=None).values_list("responsible_user_id", flat=True))
+            current = set(
+                self.instance.evaluators.filter(kind=Evaluator.Kind.LEADER).values_list("responsible_user_id", flat=True)
+            )
         else:
             current = set()
         leaders = set(attrs["leaders"]) if "leaders" in attrs else current
         if self.instance and current - leaders:
             voted = EvaluationVote.objects.filter(
-                evaluator__campaign=self.instance, evaluator__department=None,
+                evaluator__campaign=self.instance, evaluator__kind=Evaluator.Kind.LEADER,
                 evaluator__responsible_user__in=current - leaders,
             ).exists()
             if voted:
@@ -99,7 +116,10 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
         if leaders:
             directions = attrs.get("directions", getattr(self.instance, "directions", None)) or []
             criteria = attrs.get("leader_criteria", getattr(self.instance, "leader_criteria", None)) or {}
-            missing = [Direction(d).label for d in directions if not (criteria.get(d) or "").strip()]
+            missing = [
+                Direction(d).label for d in directions
+                if d not in NOMINATIONS and not (criteria.get(d) or "").strip()
+            ]
             if missing:
                 raise serializers.ValidationError(
                     {"detail": f"Rahbariyat mezonini kiriting: {', '.join(missing)}"}
@@ -110,19 +130,21 @@ class EvaluationCampaignSerializer(serializers.ModelSerializer):
     def create(self, validated_data):
         leaders = validated_data.pop("leaders", [])
         campaign = super().create(validated_data)
-        if Direction.DEPARTMENT in campaign.directions:
-            candidate_import.sync_departments(campaign)
+        for direction in SYSTEM_ONLY:
+            if direction in campaign.directions:
+                candidate_import.sync_system(campaign, direction)
         services.sync_leaders(campaign, leaders)
         return campaign
 
     @transaction.atomic
     def update(self, instance, validated_data):
         leaders = validated_data.pop("leaders", None)
-        had_departments = Direction.DEPARTMENT in instance.directions
+        old_directions = set(instance.directions)
         old_points = list(instance.leader_points)
         campaign = super().update(instance, validated_data)
-        if not had_departments and Direction.DEPARTMENT in campaign.directions:
-            candidate_import.sync_departments(campaign)
+        for direction in SYSTEM_ONLY:
+            if direction not in old_directions and direction in campaign.directions:
+                candidate_import.sync_system(campaign, direction)
         services.sync_leaders(campaign, leaders)
         if campaign.leader_points != old_points:
             services.recalc_leader_points(campaign)
@@ -141,9 +163,13 @@ class CampaignShortSerializer(serializers.ModelSerializer):
 # ── Baholovchi bo'lim (super admin) ──────────────────────────────────────────
 
 class EvaluatorSerializer(serializers.ModelSerializer):
-    # Rahbariyat (department=None) shu yerda emas, davr oynasida boshqariladi
-    department = serializers.PrimaryKeyRelatedField(queryset=Department.objects.all())
-    department_name = serializers.SerializerMethodField()
+    """Bo'lim yoki kafedra baholovchi. Rahbariyat davr oynasida boshqariladi, xodim byulletenlari
+    (nominatsiya) avtomatik yaratiladi."""
+    department = serializers.PrimaryKeyRelatedField(
+        queryset=Department.objects.all(), required=False, allow_null=True
+    )
+    chair = serializers.PrimaryKeyRelatedField(queryset=Chair.objects.all(), required=False, allow_null=True)
+    department_name = serializers.CharField(source="unit_label", read_only=True)
     is_leader = serializers.BooleanField(read_only=True)
     place_points = serializers.SerializerMethodField()
     direction_display = serializers.CharField(source="get_direction_display", read_only=True)
@@ -158,14 +184,12 @@ class EvaluatorSerializer(serializers.ModelSerializer):
     class Meta:
         model = Evaluator
         fields = [
-            "id", "campaign", "department", "department_name", "is_leader", "direction", "direction_display",
+            "id", "campaign", "department", "chair", "kind", "department_name", "is_leader", "direction",
+            "direction_display",
             "criteria", "responsible_user", "responsible_user_name", "voters", "place_points",
             "is_submitted", "submitted_by_name", "submitted_at", "votes",
         ]
-        read_only_fields = ["submitted_at"]
-
-    def get_department_name(self, obj):
-        return "Rahbariyat" if obj.is_leader else obj.department.name
+        read_only_fields = ["submitted_at", "kind"]
 
     def get_place_points(self, obj):
         return [obj.place_points()[p] for p in sorted(PLACE_POINTS)]
@@ -174,7 +198,7 @@ class EvaluatorSerializer(serializers.ModelSerializer):
         """Ovoz bera oladiganlar ismi — hech kim bo'lmasa admin ogohlantiriladi."""
         if obj.responsible_user_id:
             return [obj.responsible_user.full_name]
-        heads = getattr(obj.department, "head_roles", None)
+        heads = getattr(obj.chair or obj.department, "head_roles", None)
         if heads is None:
             return []
         return sorted({role.user.full_name for role in heads if role.user.is_active})
@@ -182,21 +206,39 @@ class EvaluatorSerializer(serializers.ModelSerializer):
     def get_votes(self, obj):
         return VoteReadSerializer(obj.votes.all(), many=True).data
 
+    def validate_criteria(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError("Mezonni kiriting")
+        return value
+
     def validate(self, attrs):
-        if self.instance and self.instance.is_leader:
+        if self.instance and (self.instance.is_leader or self.instance.is_employee):
             raise serializers.ValidationError({"detail": "Rahbariyat davr oynasida (\"Tahrirlash\") boshqariladi"})
         campaign = attrs.get("campaign", getattr(self.instance, "campaign", None))
         department = attrs.get("department", getattr(self.instance, "department", None))
+        chair = attrs.get("chair", getattr(self.instance, "chair", None))
         direction = attrs.get("direction", getattr(self.instance, "direction", None))
         if campaign and direction not in campaign.directions:
             raise serializers.ValidationError({"detail": "Bu davrda bunday yo'nalish baholanmaydi"})
-        duplicates = Evaluator.objects.filter(campaign=campaign, department=department, direction=direction)
+        if direction in NOMINATIONS:
+            raise serializers.ValidationError(
+                {"detail": "Nominatsiyada har bir xodim o'zi ovoz beradi — baholovchi qo'shilmaydi"}
+            )
+        if bool(department) == bool(chair):
+            raise serializers.ValidationError({"detail": "Bo'lim yoki kafedradan bittasini tanlang"})
+        unit = {"chair": chair} if chair else {"department": department}
+        duplicates = Evaluator.objects.filter(campaign=campaign, direction=direction, **unit)
         if self.instance:
             duplicates = duplicates.exclude(pk=self.instance.pk)
         if duplicates.exists():
+            unit_word = "kafedra" if chair else "bo'lim"
             raise serializers.ValidationError(
-                {"detail": "Bu bo'lim shu yo'nalishda allaqachon baholovchi sifatida qo'shilgan"}
+                {"detail": f"Bu {unit_word} shu yo'nalishda allaqachon baholovchi sifatida qo'shilgan"}
             )
+        attrs["kind"] = Evaluator.Kind.CHAIR if chair else Evaluator.Kind.DEPARTMENT
+        if "department" in attrs or "chair" in attrs or not self.instance:
+            attrs["department"], attrs["chair"] = (None, chair) if chair else (department, None)
         return attrs
 
 
@@ -230,8 +272,10 @@ class EvaluationCandidateSerializer(serializers.ModelSerializer):
         direction = attrs.get("direction", getattr(self.instance, "direction", None))
         if campaign and direction not in campaign.directions:
             raise serializers.ValidationError({"detail": "Bu davrda bunday yo'nalish baholanmaydi"})
-        if direction == Direction.DEPARTMENT:
-            raise serializers.ValidationError({"detail": "Bo'limlar tizimdan olinadi — \"Tizimdan yangilash\""})
+        if direction in SYSTEM_ONLY:
+            raise serializers.ValidationError(
+                {"detail": f"{Direction(direction).label} tizimdan olinadi — \"Tizimdan yangilash\""}
+            )
         return attrs
 
     def validate_full_name(self, value):
@@ -245,7 +289,7 @@ class EvaluationCandidateSerializer(serializers.ModelSerializer):
 
 class MyEvaluatorSerializer(serializers.ModelSerializer):
     campaign = CampaignShortSerializer(read_only=True)
-    department_name = serializers.SerializerMethodField()
+    department_name = serializers.CharField(source="unit_label", read_only=True)
     is_leader = serializers.BooleanField(read_only=True)
     place_points = serializers.SerializerMethodField()
     direction_display = serializers.CharField(source="get_direction_display", read_only=True)
@@ -255,12 +299,9 @@ class MyEvaluatorSerializer(serializers.ModelSerializer):
     class Meta:
         model = Evaluator
         fields = [
-            "id", "campaign", "department_name", "is_leader", "direction", "direction_display", "criteria",
+            "id", "campaign", "kind", "department_name", "is_leader", "direction", "direction_display", "criteria",
             "place_points", "is_submitted", "submitted_at", "votes",
         ]
-
-    def get_department_name(self, obj):
-        return "Rahbariyat" if obj.is_leader else obj.department.name
 
     def get_place_points(self, obj):
         return [obj.place_points()[p] for p in sorted(PLACE_POINTS)]

@@ -1,8 +1,11 @@
 """
 Nomzodlar ro'yxatini yuklash: Excel (.xlsx) fayldan yoki tizimdan (foydalanuvchilar / bo'limlar).
 
-"Bo'limlar" yo'nalishida nomzodlar faqat tizimdan olinadi (asosiy institutning faol bo'limlari):
-yo'nalish davrga qo'shilganda avtomatik, keyin "Tizimdan yangilash" bilan.
+"Bo'limlar" va "Filiallar" yo'nalishida nomzodlar faqat tizimdan olinadi (asosiy institutning faol
+bo'limlari / faol filiallar): yo'nalish davrga qo'shilganda avtomatik, keyin "Tizimdan yangilash" bilan.
+
+Nominatsiyalar (erkak / ayol): tizimdan — bo'lim va kafedra xodimlari, jinsi familiya (-ova/-eva…)
+yoki ism bo'yicha taxmin qilinadi; aniqlanmaganlari qo'lda qo'shiladi.
 
 Excel: birinchi varaq. Sarlavha qatori (birinchi 10 qatordan) ustun nomlari bo'yicha
 aniqlanadi: "F.I.Sh." (majburiy), "Bo'lim"/"Kafedra", "Lavozim". Sarlavha topilmasa —
@@ -10,11 +13,12 @@ A: F.I.Sh., B: bo'lim/kafedra, C: lavozim ("№" ustuni bo'lsa o'tkazib yuborila
 Takroriy nomzod (F.I.Sh. + bo'lim bir xil) qayta qo'shilmaydi.
 """
 from django.db import transaction
+from django.db.models import Q
 
 from apps.accounts.models import UserRoleAssignment
 from apps.organizations.models import Department, Organization
 
-from .models import EvaluationCandidate, Evaluator
+from .models import NOMINATIONS, EvaluationCandidate, Evaluator
 
 MAX_ROWS = 3000
 HEADER_SCAN_ROWS = 10
@@ -135,15 +139,78 @@ def add_candidates(campaign, direction, items):
     return {"created": created, "skipped": skipped}
 
 
-def sync_departments(campaign):
-    """"Bo'limlar" yo'nalishi nomzodlari — tizimdagi bo'limlar (yo'qlari qo'shiladi)."""
-    direction = Evaluator.Direction.DEPARTMENT
+def sync_system(campaign, direction):
+    """Faqat tizimdan olinadigan yo'nalish nomzodlari (bo'limlar / filiallar) — yo'qlari qo'shiladi."""
     return add_candidates(campaign, direction, system_candidates(direction))
 
 
+# ── Jins taxmini (nominatsiyalar uchun) ──────────────────────────────────────
+_FEMALE_SURNAME = ("ova", "eva", "yeva", "ina", "aya", "ова", "ева", "ина", "ая")
+_MALE_SURNAME = ("ov", "ev", "yev", "in", "iy", "ов", "ев", "ин", "ий")
+_MALE_NAMES_A = {"musa", "isa", "mustafa", "yahya", "zakariya", "murtaza", "mirza", "муса", "иса", "мустафа"}
+
+
+def guess_gender(user):
+    """"M", "F" yoki None (aniqlanmadi) — familiya qo'shimchasi, bo'lmasa ism oxiri bo'yicha."""
+    last = _norm(user.last_name)
+    if last.endswith(_FEMALE_SURNAME):
+        return "F"
+    if last.endswith(_MALE_SURNAME):
+        return "M"
+    first = _norm(user.first_name).split(" ")[0] if user.first_name else ""
+    if first.endswith(("a", "а", "я")) and first not in _MALE_NAMES_A:
+        return "F"
+    return None
+
+
+def _person_items(main, direction):
+    """Asosiy institut xodimlari: STAFF — bo'limdagilar, TEACHER — kafedradagilar,
+    nominatsiyalar — ikkalasi (bitta odam bir marta)."""
+    qs = UserRoleAssignment.objects.filter(
+        is_active=True, user__is_active=True, user__is_archived=False,
+    ).select_related("user", "department", "chair")
+    in_chair = Q(chair__isnull=False, chair__is_active=True)
+    in_dept = Q(department__isnull=False, department__is_active=True)
+    if main:
+        in_chair &= Q(chair__organization=main)
+        in_dept &= Q(department__organization=main)
+    if direction == Evaluator.Direction.TEACHER:
+        qs = qs.filter(in_chair)
+    elif direction == Evaluator.Direction.STAFF:
+        qs = qs.filter(in_dept)
+    else:
+        qs = qs.filter(in_dept | in_chair)
+
+    items, seen = [], set()
+    for role in qs.order_by("user__last_name", "user__first_name", "-is_head", "id"):
+        if role.user_id in seen:
+            continue
+        seen.add(role.user_id)
+        if direction == Evaluator.Direction.TEACHER:
+            unit = role.chair
+        elif direction == Evaluator.Direction.STAFF:
+            unit = role.department
+        else:
+            unit = role.chair or role.department
+        items.append({
+            "full_name": _clean(role.user.full_name),
+            "unit_name": _clean(unit.name if unit else ""),
+            "position": _clean(role.custom_role_name or role.get_role_display()),
+            "user": role.user,
+        })
+    return items
+
+
+def undetected_gender():
+    """Jinsi aniqlanmagan xodimlar F.I.Sh. — admin ularni qo'lda qo'shadi."""
+    items = _person_items(Organization.get_main(), Evaluator.Direction.MALE)
+    return [i["full_name"] for i in items if guess_gender(i["user"]) is None]
+
+
 def system_candidates(direction):
-    """Tizimdan nomzodlar (asosiy institut, filiallar qatnashmaydi):
-    DEPARTMENT — faol bo'limlar, STAFF — bo'limga biriktirilganlar, TEACHER — kafedraga biriktirilganlar."""
+    """Tizimdan nomzodlar (asosiy institut; filiallar faqat "Filiallar" yo'nalishida nomzod):
+    DEPARTMENT — faol bo'limlar, BRANCH — faol filiallar, STAFF — bo'limga biriktirilganlar,
+    TEACHER — kafedraga biriktirilganlar, MALE / FEMALE — barcha xodimlar jinsi bo'yicha."""
     main = Organization.get_main()
     if direction == Evaluator.Direction.DEPARTMENT:
         departments = Department.objects.filter(is_active=True)
@@ -153,28 +220,11 @@ def system_candidates(direction):
             {"full_name": _clean(d.name), "unit_name": "", "position": "", "department": d}
             for d in departments.order_by("name")
         ]
-    qs = UserRoleAssignment.objects.filter(
-        is_active=True, user__is_active=True, user__is_archived=False,
-    ).select_related("user", "department", "chair")
-    if direction == Evaluator.Direction.TEACHER:
-        qs = qs.exclude(chair=None).filter(chair__is_active=True)
-        if main:
-            qs = qs.filter(chair__organization=main)
-    else:
-        qs = qs.exclude(department=None).filter(department__is_active=True)
-        if main:
-            qs = qs.filter(department__organization=main)
-
-    items, seen = [], set()
-    for role in qs.order_by("user__last_name", "user__first_name", "-is_head", "id"):
-        if role.user_id in seen:
-            continue
-        seen.add(role.user_id)
-        unit = role.chair if direction == Evaluator.Direction.TEACHER else role.department
-        items.append({
-            "full_name": _clean(role.user.full_name),
-            "unit_name": _clean(unit.name if unit else ""),
-            "position": _clean(role.custom_role_name or role.get_role_display()),
-            "user": role.user,
-        })
+    if direction == Evaluator.Direction.BRANCH:
+        branches = Organization.objects.filter(org_type=Organization.OrgType.BRANCH, is_active=True)
+        return [{"full_name": _clean(o.name), "unit_name": "", "position": ""} for o in branches.order_by("name")]
+    items = _person_items(main, direction)
+    if direction in NOMINATIONS:
+        wanted = "F" if direction == Evaluator.Direction.FEMALE else "M"
+        items = [i for i in items if guess_gender(i["user"]) == wanted]
     return items

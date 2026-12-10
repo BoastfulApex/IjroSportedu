@@ -11,6 +11,11 @@ super admin belgilagan mas'ul shaxs (responsible_user, masalan "Matbuot kotibi" 
 Rahbariyat (rektor, prorektorlar — bo'limga biriktirilmagan foydalanuvchilar) davr oynasida
 belgilanadi: har biri har yo'nalish uchun bo'limsiz baholovchi (department=None,
 responsible_user=rahbar) bo'ladi, umumiy mezon va yuqoriroq ballar bilan (standart 15/12/8).
+
+Kafedra ham baholovchi bo'la oladi (chair) — kafedra mudiri ovoz beradi.
+
+Nominatsiyalar ("Eng namunali xodim" — erkak / ayol) mezonsiz: institutning har bir xodimi
+o'zi ovoz beradi (kind=EMPLOYEE, byulleten birinchi kirganda yaratiladi), rahbariyat — o'z ballari bilan.
 """
 from django.conf import settings
 from django.db import models
@@ -26,6 +31,15 @@ class Direction(models.TextChoices):
     DEPARTMENT = "DEPARTMENT", "Bo'limlar"
     STAFF = "STAFF", "Xodimlar"
     TEACHER = "TEACHER", "Professor-o'qituvchilar"
+    BRANCH = "BRANCH", "Filiallar"
+    MALE = "MALE", "Eng namunali xodim (erkak)"
+    FEMALE = "FEMALE", "Eng namunali xodim (ayol)"
+
+
+# Mezonsiz nominatsiyalar — hamma xodim shaxsan ovoz beradi
+NOMINATIONS = (Direction.MALE, Direction.FEMALE)
+# Nomzodlari faqat tizimdan olinadigan yo'nalishlar (bo'limlar, filiallar)
+SYSTEM_ONLY = (Direction.DEPARTMENT, Direction.BRANCH)
 
 
 def default_directions():
@@ -74,9 +88,16 @@ class EvaluationCampaign(models.Model):
 
 class Evaluator(models.Model):
     """Baholovchi: bitta davr, bitta yo'nalish, o'z mezoni.
-    Bo'lim (department) yoki rahbariyat a'zosi (department=None, responsible_user=rahbar)."""
+    Bo'lim (department), kafedra (chair), rahbariyat a'zosi yoki nominatsiyada xodimning o'zi
+    (ikkalasida department=chair=None, responsible_user=shaxs)."""
 
     Direction = Direction
+
+    class Kind(models.TextChoices):
+        DEPARTMENT = "DEPARTMENT", "Bo'lim"
+        CHAIR = "CHAIR", "Kafedra"
+        LEADER = "LEADER", "Rahbariyat"
+        EMPLOYEE = "EMPLOYEE", "Xodim"
 
     campaign = models.ForeignKey(
         EvaluationCampaign, on_delete=models.CASCADE, related_name="evaluators",
@@ -87,9 +108,15 @@ class Evaluator(models.Model):
         "organizations.Department", on_delete=models.CASCADE, null=True, blank=True,
         related_name="evaluator_entries", verbose_name="Baholovchi bo'lim",
     )
+    chair = models.ForeignKey(
+        "organizations.Chair", on_delete=models.CASCADE, null=True, blank=True,
+        related_name="evaluator_entries", verbose_name="Baholovchi kafedra",
+    )
+    kind = models.CharField("Turi", max_length=10, choices=Kind.choices, default=Kind.DEPARTMENT, db_index=True)
     direction = models.CharField("Yo'nalish", max_length=10, choices=Direction.choices, db_index=True)
-    criteria = models.TextField("Mezon")
-    # Bo'sh bo'lsa — bo'lim boshlig'i ovoz beradi; rahbariyatda — rahbarning o'zi
+    # Nominatsiyalarda bo'sh (erkin ovoz)
+    criteria = models.TextField("Mezon", blank=True)
+    # Bo'sh bo'lsa — bo'lim boshlig'i / kafedra mudiri ovoz beradi; rahbariyat va xodimda — o'zi
     responsible_user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
         related_name="evaluator_responsibilities", verbose_name="Mas'ul shaxs",
@@ -112,9 +139,14 @@ class Evaluator(models.Model):
                 name="unique_evaluator_per_campaign_direction",
             ),
             models.UniqueConstraint(
+                fields=["campaign", "chair", "direction"],
+                name="unique_chair_evaluator_per_campaign_direction",
+            ),
+            # Rahbariyat va xodim: bitta shaxs — bitta yo'nalishda bitta byulleten
+            models.UniqueConstraint(
                 fields=["campaign", "responsible_user", "direction"],
-                condition=Q(department__isnull=True),
-                name="unique_leader_evaluator_per_campaign_direction",
+                condition=Q(department__isnull=True, chair__isnull=True),
+                name="unique_personal_evaluator_per_campaign_direction",
             ),
         ]
 
@@ -123,15 +155,30 @@ class Evaluator(models.Model):
 
     @property
     def is_leader(self):
-        return self.department_id is None
+        return self.kind == self.Kind.LEADER
+
+    @property
+    def is_employee(self):
+        return self.kind == self.Kind.EMPLOYEE
+
+    @property
+    def unit_label(self):
+        """Baholovchi nomi (rahbariyat / xodim uchun — umumiy nom)."""
+        if self.is_leader:
+            return "Rahbariyat"
+        if self.is_employee:
+            return "Shaxsiy ovoz"
+        if self.chair_id:
+            return self.chair.name
+        return self.department.name
 
     @property
     def label(self):
         """Ro'yxat va natijalarda ko'rinadigan nom."""
-        if self.is_leader:
+        if self.is_leader or self.is_employee:
             name = self.responsible_user.full_name if self.responsible_user_id else "—"
-            return f"Rahbariyat: {name}"
-        return self.department.name
+            return f"{'Rahbariyat' if self.is_leader else 'Xodim'}: {name}"
+        return self.unit_label
 
     @property
     def is_submitted(self):
@@ -155,16 +202,30 @@ class Evaluator(models.Model):
             .values_list("department_id", flat=True)
         )
 
+    @staticmethod
+    def head_chair_ids(user):
+        """Foydalanuvchi mudir bo'lgan kafedralar."""
+        from apps.accounts.models import UserRoleAssignment
+
+        return list(
+            user.role_assignments.filter(is_active=True)
+            .exclude(chair=None)
+            .filter(Q(role=UserRoleAssignment.Role.CHAIR_HEAD) | Q(is_head=True))
+            .values_list("chair_id", flat=True)
+        )
+
     @classmethod
     def voter_filter(cls, user):
         """Foydalanuvchi ovoz bera oladigan baholovchilar sharti."""
-        return Q(responsible_user=user) | Q(
-            responsible_user__isnull=True, department_id__in=cls.head_department_ids(user)
+        return Q(responsible_user=user) | Q(responsible_user__isnull=True) & (
+            Q(department_id__in=cls.head_department_ids(user)) | Q(chair_id__in=cls.head_chair_ids(user))
         )
 
     def can_vote(self, user):
         if self.responsible_user_id:
             return self.responsible_user_id == user.id
+        if self.chair_id:
+            return self.chair_id in self.head_chair_ids(user)
         return self.department_id in self.head_department_ids(user)
 
 

@@ -13,7 +13,7 @@ from apps.core.uploads import validate_upload
 
 from . import candidates as candidate_import
 from . import services
-from .models import EvaluationCampaign, EvaluationCandidate, Evaluator, EvaluationVote
+from .models import NOMINATIONS, SYSTEM_ONLY, EvaluationCampaign, EvaluationCandidate, Evaluator, EvaluationVote
 from .serializers import (
     EvaluationCampaignSerializer,
     EvaluationCandidateSerializer,
@@ -48,13 +48,20 @@ class EvaluationCampaignViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        leader_evaluators = Evaluator.objects.filter(department=None).select_related("responsible_user")
+        leader_evaluators = Evaluator.objects.filter(kind=Evaluator.Kind.LEADER).select_related("responsible_user")
+        not_employee = ~Q(evaluators__kind=Evaluator.Kind.EMPLOYEE)
         qs = EvaluationCampaign.objects.select_related("created_by").prefetch_related(
             Prefetch("evaluators", queryset=leader_evaluators, to_attr="leader_evaluators")
         ).annotate(
-            evaluators_count=Count("evaluators", distinct=True),
+            # Xodimlarning nominatsiya byulletenlari alohida sanaladi (employees_voted)
+            evaluators_count=Count("evaluators", filter=not_employee, distinct=True),
             submitted_count=Count(
-                "evaluators", filter=Q(evaluators__submitted_at__isnull=False), distinct=True
+                "evaluators", filter=not_employee & Q(evaluators__submitted_at__isnull=False), distinct=True
+            ),
+            employees_voted=Count(
+                "evaluators__responsible_user",
+                filter=Q(evaluators__kind=Evaluator.Kind.EMPLOYEE, evaluators__submitted_at__isnull=False),
+                distinct=True,
             ),
         )
         if can_view_all(user):
@@ -90,8 +97,9 @@ class EvaluationCampaignViewSet(viewsets.ModelViewSet):
 
 
 class EvaluatorViewSet(viewsets.ModelViewSet):
-    """Baholovchi bo'limlar. Boshqarish — super admin, jarayonni ko'rish — rektor ham.
-    `my` va `submit` — ovoz beruvchi (bo'lim boshlig'i yoki mas'ul shaxs)."""
+    """Baholovchi bo'limlar va kafedralar. Boshqarish — super admin, jarayonni ko'rish — rektor ham.
+    `my` va `submit` — ovoz beruvchi (bo'lim boshlig'i, kafedra mudiri, mas'ul shaxs, rahbariyat
+    yoki nominatsiyada xodimning o'zi)."""
     permission_classes = [IsAuthenticated]
     serializer_class = EvaluatorSerializer
     pagination_class = None
@@ -100,18 +108,20 @@ class EvaluatorViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         head_roles = UserRoleAssignment.objects.filter(is_active=True).filter(
-            Q(role=UserRoleAssignment.Role.DEPT_HEAD) | Q(is_head=True)
+            Q(role__in=[UserRoleAssignment.Role.DEPT_HEAD, UserRoleAssignment.Role.CHAIR_HEAD]) | Q(is_head=True)
         ).select_related("user")
         qs = Evaluator.objects.select_related(
-            "campaign", "department", "responsible_user", "submitted_by"
+            "campaign", "department", "chair", "responsible_user", "submitted_by"
         ).prefetch_related(
             Prefetch("department__role_assignments", queryset=head_roles, to_attr="head_roles"),
+            Prefetch("chair__role_assignments", queryset=head_roles, to_attr="head_roles"),
             Prefetch("votes", queryset=EvaluationVote.objects.select_related("candidate")),
         )
         if self.action in ("my", "submit"):
             return qs.filter(Evaluator.voter_filter(user))
         if can_view_all(user):
-            return qs
+            # Xodimlarning shaxsiy byulletenlari ro'yxatda ko'rsatilmaydi (yuzlab bo'ladi, ovoz siri)
+            return qs.exclude(kind=Evaluator.Kind.EMPLOYEE)
         return qs.none()
 
     def check_permissions(self, request):
@@ -120,15 +130,30 @@ class EvaluatorViewSet(viewsets.ModelViewSet):
             raise PermissionDenied("Ruxsat yo'q")
 
     def perform_destroy(self, instance):
-        if instance.is_leader:
+        if instance.is_leader or instance.is_employee:
             raise ValidationError({"detail": "Rahbariyat davr oynasida (\"Tahrirlash\") boshqariladi"})
         instance.delete()
 
     @action(detail=False, methods=["get"])
     def my(self, request):
         """Ochiq davrdagi baholashlarim (eslatma oynasi va baholash sahifasi uchun)."""
+        services.ensure_employee_ballots(request.user)
         qs = self.get_queryset().filter(campaign__status=EvaluationCampaign.Status.OPEN)
-        return Response(MyEvaluatorSerializer(qs, many=True).data)
+        # Davrdan olib tashlangan yo'nalish byulletenlari ko'rsatilmaydi
+        items = [e for e in qs if e.direction in e.campaign.directions]
+        return Response(MyEvaluatorSerializer(items, many=True).data)
+
+    @action(detail=False, methods=["post"], url_path="add-chairs")
+    def add_chairs(self, request):
+        """Barcha kafedralarni bitta mezon bilan baholovchi qilib qo'shish."""
+        campaign = get_object_or_404(EvaluationCampaign, pk=request.data.get("campaign") or 0)
+        direction = request.data.get("direction")
+        criteria = str(request.data.get("criteria") or "").strip()
+        if direction not in campaign.directions or direction in NOMINATIONS:
+            raise ValidationError({"detail": "Yo'nalish noto'g'ri"})
+        if not criteria:
+            raise ValidationError({"detail": "Mezonni kiriting"})
+        return Response(services.add_chair_evaluators(campaign, direction, criteria))
 
     @action(detail=True, methods=["post"])
     def submit(self, request, pk=None):
@@ -186,8 +211,9 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["post"], url_path="import-excel", parser_classes=[MultiPartParser, FormParser])
     def import_excel(self, request):
         campaign, direction = self._target(request)
-        if direction == Evaluator.Direction.DEPARTMENT:
-            return Response({"detail": "Bo'limlar tizimdan olinadi — \"Tizimdan yangilash\""},
+        if direction in SYSTEM_ONLY:
+            label = Evaluator.Direction(direction).label
+            return Response({"detail": f"{label} tizimdan olinadi — \"Tizimdan yangilash\""},
                             status=status.HTTP_400_BAD_REQUEST)
         file = request.FILES.get("file")
         if not file:
@@ -214,7 +240,12 @@ class EvaluationCandidateViewSet(viewsets.ModelViewSet):
     def import_system(self, request):
         campaign, direction = self._target(request)
         items = candidate_import.system_candidates(direction)
-        return Response(candidate_import.add_candidates(campaign, direction, items))
+        result = candidate_import.add_candidates(campaign, direction, items)
+        if direction in NOMINATIONS:
+            # Jinsi aniqlanmaganlar — admin ularni qo'lda qo'shadi
+            unknown = candidate_import.undetected_gender()
+            result.update(unknown=len(unknown), unknown_names=unknown[:30])
+        return Response(result)
 
     @action(detail=False, methods=["post"])
     def clear(self, request):
