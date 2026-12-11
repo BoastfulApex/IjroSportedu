@@ -102,16 +102,6 @@ class User(AbstractBaseUser, PermissionsMixin):
             role=UserRoleAssignment.Role.INSTITUTE_LEADER, is_active=True
         ).exists()
 
-    def sees_only_department_staff(self):
-        """Tashkilot rahbari xodim tanlashda faqat bo'limga biriktirilganlarni ko'radi.
-        Rahbarlik rol yoki is_institute_leader belgisi bilan beriladi (frontend usePermissions kabi)."""
-        if self.is_super_admin():
-            return False
-        return self.role_assignments.filter(is_active=True).filter(
-            models.Q(role=UserRoleAssignment.Role.INSTITUTE_LEADER)
-            | models.Q(is_institute_leader=True)
-        ).exists()
-
     def is_branch_leader(self):
         return self.role_assignments.filter(
             role=UserRoleAssignment.Role.BRANCH_LEADER, is_active=True

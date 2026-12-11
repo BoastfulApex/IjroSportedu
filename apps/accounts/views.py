@@ -19,6 +19,7 @@ from .serializers import (
 )
 from .permissions import IsSuperAdmin, HasActiveRole
 from apps.core.audit import audit
+from apps.organizations.models import Organization
 
 
 class LoginView(TokenObtainPairView):
@@ -180,7 +181,11 @@ class PublicUserSearchView(generics.ListAPIView):
     permission_classes = [IsAuthenticated, HasActiveRole]
 
     def get_queryset(self):
-        qs = User.objects.filter(is_active=True)
+        # Rol yoki lavozim biriktirilmagan (shunchaki ro'yxatdan o'tgan) hisoblar ko'rinmaydi
+        qs = User.objects.filter(
+            is_active=True,
+            pk__in=UserRoleAssignment.objects.filter(is_active=True).values("user_id"),
+        )
         params = self.request.query_params
 
         depts_param  = params.get("departments", "").strip()
@@ -216,15 +221,15 @@ class PublicUserSearchView(generics.ListAPIView):
 
         # Tashkilot bo'yicha filterlash (rahbar qidirish)
         if org_param and org_param.isdigit():
-            org_filter = {
-                "role_assignments__organization_id": int(org_param),
-                "role_assignments__is_active": True,
-            }
-            # Tashkilot rahbariga faqat bo'limga biriktirilgan xodimlar ko'rinadi.
-            # Rahbar (role=...) va kafedra (chairs=...) qidiruviga ta'sir qilmaydi.
-            if not role_param and not chairs_param and self.request.user.sees_only_department_staff():
-                org_filter["role_assignments__department__isnull"] = False
-            qs = qs.filter(**org_filter).distinct()
+            org_id = int(org_param)
+            org_q = Q(role_assignments__organization_id=org_id)
+            # Tashkiloti ko'rsatilmagan rol/lavozim egalari asosiy institutda chiqadi
+            # (rahbar — role=... — qidiruviga qo'shilmaydi)
+            if not role_param and Organization.objects.filter(
+                pk=org_id, org_type=Organization.OrgType.MAIN
+            ).exists():
+                org_q |= Q(role_assignments__organization__isnull=True)
+            qs = qs.filter(org_q, role_assignments__is_active=True).distinct()
 
         # Rol bo'yicha filterlash
         if role_param:

@@ -102,51 +102,60 @@ class ArchiveAndDeleteUserTests(TestCase):
 
 
 class UserSearchTests(TestCase):
-    """Ijrochi tanlash ro'yxati (/api/auth/users/search/)."""
+    """Ijrochi tanlash ro'yxati (/api/auth/users/search/): rol yoki lavozimi borlar ko'rinadi."""
 
     def setUp(self):
         Role = UserRoleAssignment.Role
         self.org = Organization.objects.create(name="Institut", org_type="MAIN")
+        self.branch = Organization.objects.create(name="Filial", org_type="BRANCH", parent=self.org)
         dept = Department.objects.create(name="Bo'lim", organization=self.org)
-        self.in_dept = self._user("bolimli@test.uz", Role.EMPLOYEE, department=dept)
-        self.no_dept = self._user("bolimsiz@test.uz", Role.EMPLOYEE)
-        self.leader = self._user("rektor@test.uz", Role.INSTITUTE_LEADER)
-        self.flag_leader = self._user("rahbar@test.uz", Role.EMPLOYEE, is_institute_leader=True)
+        self.in_dept = self._user("bolimli@test.uz", Role.EMPLOYEE, organization=self.org, department=dept)
+        self.no_dept = self._user("bolimsiz@test.uz", Role.EMPLOYEE, organization=self.org)
+        self.leader = self._user("rektor@test.uz", Role.INSTITUTE_LEADER, organization=self.org)
+        # Tashkiloti ko'rsatilmagan, faqat lavozimi yozilgan
+        self.position = self._user("prorektor@test.uz", Role.EMPLOYEE, custom_role_name="Prorektor")
+        # Shunchaki ro'yxatdan o'tgan va lavozimi bekor qilingan
+        self._create("yangi@test.uz")
+        self._user("eski@test.uz", Role.EMPLOYEE, custom_role_name="Prorektor", is_active=False)
+
+    def _create(self, email):
+        return User.objects.create_user(email=email, password="Parol-12345", is_active=True)
 
     def _user(self, email, role, **extra):
-        user = User.objects.create_user(email=email, password="Parol-12345", is_active=True)
-        UserRoleAssignment.objects.create(user=user, role=role, organization=self.org, **extra)
+        user = self._create(email)
+        UserRoleAssignment.objects.create(user=user, role=role, **extra)
         return user
 
     def _search(self, as_user, **params):
         api = APIClient()
         api.force_authenticate(as_user)
-        resp = api.get("/api/auth/users/search/", {"organization": self.org.pk, **params})
+        resp = api.get("/api/auth/users/search/", params)
         self.assertEqual(resp.status_code, 200)
         return {u["id"] for u in resp.data["results"]}
 
-    def test_institute_leader_sees_only_department_staff(self):
-        for leader in (self.leader, self.flag_leader):
-            self.assertEqual(self._search(leader), {self.in_dept.pk})
+    def test_everyone_with_role_or_position_is_visible(self):
+        expected = {self.in_dept.pk, self.no_dept.pk, self.leader.pk, self.position.pk}
+        for viewer in (self.leader, self.in_dept):
+            self.assertEqual(self._search(viewer, organization=self.org.pk), expected)
+            # Umumiy qidiruvda ham rolsizlar chiqmaydi
+            self.assertEqual(self._search(viewer, search="test.uz"), expected)
 
-    def test_others_still_see_everyone(self):
-        self.assertIn(self.no_dept.pk, self._search(self.in_dept))
+    def test_position_without_organization_not_in_branch(self):
+        self.assertEqual(self._search(self.leader, organization=self.branch.pk), set())
 
-    def test_leader_search_by_role_not_affected(self):
-        self.assertEqual(self._search(self.leader, role="INSTITUTE_LEADER"), {self.leader.pk})
+    def test_search_by_role(self):
+        self.assertEqual(self._search(self.leader, organization=self.org.pk, role="INSTITUTE_LEADER"),
+                         {self.leader.pk})
 
-    def test_deputy_leader_visible_and_has_no_extra_permissions(self):
+    def test_deputy_leader_has_no_extra_permissions(self):
         admin = self._user("sa@test.uz", UserRoleAssignment.Role.SUPER_ADMIN)
-        deputy = User.objects.create_user(email="prorektor@test.uz", password="Parol-12345", is_active=True)
+        deputy = self._create("orinbosar@test.uz")
         api = APIClient()
         api.force_authenticate(admin)
-        url = f"/api/admin/users/{deputy.pk}/assign-role/"
-        data = {"role": "DEPUTY_LEADER", "custom_role_name": "Prorektor/Direktor o'rinbosari"}
-        self.assertEqual(api.post(url, data, format="json").status_code, 400)  # tashkilotsiz
-
-        resp = api.post(url, {**data, "organization": self.org.pk}, format="json")
+        resp = api.post(f"/api/admin/users/{deputy.pk}/assign-role/",
+                        {"role": "DEPUTY_LEADER", "custom_role_name": "Prorektor"}, format="json")
         self.assertEqual(resp.status_code, 201, resp.data)
         self.assertFalse(resp.data["is_head"])
         self.assertFalse(resp.data["can_create_tasks"])
         self.assertFalse(deputy.is_institute_leader() or deputy.is_branch_leader())
-        self.assertIn(deputy.pk, self._search(self.leader))
+        self.assertIn(deputy.pk, self._search(self.leader, organization=self.org.pk))
