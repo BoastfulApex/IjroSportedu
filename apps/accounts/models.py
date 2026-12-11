@@ -102,6 +102,16 @@ class User(AbstractBaseUser, PermissionsMixin):
             role=UserRoleAssignment.Role.INSTITUTE_LEADER, is_active=True
         ).exists()
 
+    def sees_only_department_staff(self):
+        """Tashkilot rahbari xodim tanlashda faqat bo'limga biriktirilganlarni ko'radi.
+        Rahbarlik rol yoki is_institute_leader belgisi bilan beriladi (frontend usePermissions kabi)."""
+        if self.is_super_admin():
+            return False
+        return self.role_assignments.filter(is_active=True).filter(
+            models.Q(role=UserRoleAssignment.Role.INSTITUTE_LEADER)
+            | models.Q(is_institute_leader=True)
+        ).exists()
+
     def is_branch_leader(self):
         return self.role_assignments.filter(
             role=UserRoleAssignment.Role.BRANCH_LEADER, is_active=True
@@ -133,6 +143,8 @@ class UserRoleAssignment(models.Model):
     class Role(models.TextChoices):
         SUPER_ADMIN = "SUPER_ADMIN", "Super Admin"
         INSTITUTE_LEADER = "INSTITUTE_LEADER", "Institut Rahbari"
+        # Hozircha qo'shimcha ruxsatlari yo'q (EMPLOYEE bilan bir xil)
+        DEPUTY_LEADER = "DEPUTY_LEADER", "Prorektor/Direktor o'rinbosari"
         BRANCH_LEADER = "BRANCH_LEADER", "Filial Rahbari"
         DEPT_HEAD = "DEPT_HEAD", "Bo'lim Boshlig'i"
         CHAIR_HEAD = "CHAIR_HEAD", "Kafedra Mudiri"

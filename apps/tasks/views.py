@@ -476,10 +476,6 @@ class TaskViewSet(viewsets.ModelViewSet):
         if task.assignees.filter(user=user).exists():
             return Response({"detail": "Ijrochi allaqachon biriktirilgan"}, status=status.HTTP_400_BAD_REQUEST)
 
-        # Faqat bitta asosiy ijrochi bo'lishi mumkin — avvalgi primary'ni tozala
-        if is_primary:
-            task.assignees.filter(is_primary=True).update(is_primary=False)
-
         assignee = TaskAssignee.objects.create(
             task=task,
             user=user,

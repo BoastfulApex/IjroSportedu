@@ -210,5 +210,8 @@ class AssignRoleSerializer(serializers.ModelSerializer):
         ]
 
     def validate(self, attrs):
-        # Bo'lim/kafedra endi ixtiyoriy — hech qanday majburiy tekshiruv yo'q
+        # Bo'lim/kafedra ixtiyoriy. Prorektor uchun tashkilot shart: usiz lavozim bo'limi
+        # yaratilmaydi (ensure_position_department) va u ijrochi tanlashda chiqmaydi.
+        if attrs.get("role") == UserRoleAssignment.Role.DEPUTY_LEADER and not attrs.get("organization"):
+            raise serializers.ValidationError({"organization": "Tashkilotni tanlang"})
         return attrs

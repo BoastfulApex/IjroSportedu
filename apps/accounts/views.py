@@ -216,10 +216,15 @@ class PublicUserSearchView(generics.ListAPIView):
 
         # Tashkilot bo'yicha filterlash (rahbar qidirish)
         if org_param and org_param.isdigit():
-            qs = qs.filter(
-                role_assignments__organization_id=int(org_param),
-                role_assignments__is_active=True,
-            ).distinct()
+            org_filter = {
+                "role_assignments__organization_id": int(org_param),
+                "role_assignments__is_active": True,
+            }
+            # Tashkilot rahbariga faqat bo'limga biriktirilgan xodimlar ko'rinadi.
+            # Rahbar (role=...) va kafedra (chairs=...) qidiruviga ta'sir qilmaydi.
+            if not role_param and not chairs_param and self.request.user.sees_only_department_staff():
+                org_filter["role_assignments__department__isnull"] = False
+            qs = qs.filter(**org_filter).distinct()
 
         # Rol bo'yicha filterlash
         if role_param:
