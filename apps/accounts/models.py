@@ -144,7 +144,7 @@ class UserRoleAssignment(models.Model):
         SUPER_ADMIN = "SUPER_ADMIN", "Super Admin"
         INSTITUTE_LEADER = "INSTITUTE_LEADER", "Institut Rahbari"
         # Hozircha qo'shimcha ruxsatlari yo'q (EMPLOYEE bilan bir xil)
-        DEPUTY_LEADER = "DEPUTY_LEADER", "Prorektor/Direktor o'rinbosari"
+        DEPUTY_LEADER = "DEPUTY_LEADER", "Rahbar o'rinbosari"
         BRANCH_LEADER = "BRANCH_LEADER", "Filial Rahbari"
         DEPT_HEAD = "DEPT_HEAD", "Bo'lim Boshlig'i"
         CHAIR_HEAD = "CHAIR_HEAD", "Kafedra Mudiri"
