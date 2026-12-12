@@ -29,8 +29,8 @@ def can_manage(user):
     return user.is_super_admin()
 
 
-def can_view_all(user):
-    """Barcha davrlar, jarayon va natijalar: super admin va rektor."""
+def can_view_results(user):
+    """Barcha davrlar va natijalar: super admin va rektor. Nomzod/ovoz beruvchi ro'yxatlari — faqat super admin."""
     return user.is_super_admin() or user.is_institute_leader()
 
 
@@ -61,7 +61,7 @@ class EvaluationCampaignViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
                 "nominations__voters", filter=Q(nominations__voters__submitted_at__isnull=False), distinct=True,
             ),
         )
-        if can_view_all(user):
+        if can_view_results(user):
             return qs
         my_campaigns = NominationVoter.objects.filter(NominationVoter.voter_filter(user)).values(
             "nomination__campaign_id",
@@ -96,7 +96,7 @@ class NominationViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
             leaders_count=Count("voters", filter=Q(voters__is_leader=True), distinct=True),
             submitted_count=Count("voters", filter=Q(voters__submitted_at__isnull=False), distinct=True),
         )
-        if can_view_all(user):
+        if can_view_results(user):
             return qs
         return qs.filter(campaign__results_public=True)
 
@@ -108,13 +108,13 @@ class NominationViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
     @action(detail=True, methods=["get"])
     def results(self, request, pk=None):
         nomination = self.get_object()
-        if not (can_view_all(request.user) or nomination.campaign.results_public):
+        if not (can_view_results(request.user) or nomination.campaign.results_public):
             raise PermissionDenied("Ruxsat yo'q")
         return Response(services.results(nomination))
 
 
 class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
-    """Ovoz beruvchilar. Boshqarish — super admin, jarayonni ko'rish — rektor ham.
+    """Ovoz beruvchilar. Boshqarish va ko'rish — faqat super admin.
     `my` va `submit` — ovoz beruvchining o'zi."""
     permission_classes = [IsAuthenticated]
     serializer_class = NominationVoterSerializer
@@ -138,7 +138,7 @@ class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
             return qs.filter(
                 NominationVoter.voter_filter(user), nomination__campaign__status=EvaluationCampaign.Status.OPEN,
             )
-        if can_view_all(user):
+        if can_manage(user):
             return qs
         return qs.none()
 
@@ -200,7 +200,7 @@ class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
 
 class EvaluationCandidateViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
     """Nominatsiya nomzodlari. Boshqarish (qo'lda, Excel, platformadan) — super admin;
-    ko'rish — rektor va shu nominatsiyada ovoz beruvchilar (ochiq davrda)."""
+    ko'rish — super admin va shu nominatsiyada ovoz beruvchilar (ochiq davrda)."""
     permission_classes = [IsAuthenticated]
     serializer_class = EvaluationCandidateSerializer
     pagination_class = None
@@ -210,7 +210,7 @@ class EvaluationCandidateViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = EvaluationCandidate.objects.annotate(votes_count=Count("votes"))
-        if can_view_all(user):
+        if can_manage(user):
             return qs
         voter_in = NominationVoter.objects.filter(NominationVoter.voter_filter(user), nomination=OuterRef("nomination"))
         return qs.filter(Exists(voter_in), nomination__campaign__status=EvaluationCampaign.Status.OPEN)
