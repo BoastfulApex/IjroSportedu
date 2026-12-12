@@ -121,9 +121,10 @@ class DailyReport(models.Model):
 
 
 class DailyReportImage(models.Model):
-    """Kunlik hisobotga biriktirilgan rasm."""
+    """Kunlik hisobotga biriktirilgan rasm yoki fayl (nomi tarixiy — `images`)."""
     report     = models.ForeignKey(DailyReport, on_delete=models.CASCADE, related_name="images")
-    image      = models.ImageField(upload_to="daily_reports/images/%Y/%m/")
+    image      = models.FileField(upload_to="daily_reports/images/%Y/%m/", verbose_name="Fayl")
+    file_name  = models.CharField(max_length=255, blank=True, default="", verbose_name="Asl fayl nomi")
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -185,9 +186,10 @@ class WeeklyReportExtra(models.Model):
 
 
 class WeeklyReportExtraImage(models.Model):
-    """Qo'shimcha bandga biriktirilgan rasm."""
+    """Qo'shimcha bandga biriktirilgan rasm yoki fayl (nomi tarixiy — `images`)."""
     extra      = models.ForeignKey(WeeklyReportExtra, on_delete=models.CASCADE, related_name="images")
-    image      = models.ImageField(upload_to="weekly_reports/images/%Y/%m/")
+    image      = models.FileField(upload_to="weekly_reports/images/%Y/%m/", verbose_name="Fayl")
+    file_name  = models.CharField(max_length=255, blank=True, default="", verbose_name="Asl fayl nomi")
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

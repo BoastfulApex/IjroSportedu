@@ -274,14 +274,14 @@ class DailyReportViewSet(viewsets.ModelViewSet):
         report = self.get_object()
         images = request.FILES.getlist("images")
         if not images:
-            return Response({"detail": "Rasm talab qilinadi"}, status=400)
+            return Response({"detail": "Rasm yoki fayl talab qilinadi"}, status=400)
         from apps.core.uploads import validate_uploads
-        error = validate_uploads(images, kind="image")
+        error = validate_uploads(images, kind="document")
         if error:
             return Response({"detail": error}, status=400)
         created = []
         for img in images:
-            obj = DailyReportImage.objects.create(report=report, image=img)
+            obj = DailyReportImage.objects.create(report=report, image=img, file_name=img.name[:255])
             created.append(obj)
         return Response(DailyReportImageSerializer(created, many=True).data,
                         status=status.HTTP_201_CREATED)
@@ -367,9 +367,9 @@ class WeeklyReportViewSet(viewsets.ReadOnlyModelViewSet):
         content = request.data.get("content", "").strip()
         images = request.FILES.getlist("images")
         if not content and not images:
-            return Response({"detail": "Matn yoki rasm kiritilishi shart"}, status=400)
+            return Response({"detail": "Matn, rasm yoki fayl kiritilishi shart"}, status=400)
         from apps.core.uploads import validate_uploads
-        error = validate_uploads(images, kind="image")
+        error = validate_uploads(images, kind="document")
         if error:
             return Response({"detail": error}, status=400)
 
@@ -391,7 +391,7 @@ class WeeklyReportViewSet(viewsets.ReadOnlyModelViewSet):
         )
 
         for img in request.FILES.getlist("images"):
-            WeeklyReportExtraImage.objects.create(extra=extra, image=img)
+            WeeklyReportExtraImage.objects.create(extra=extra, image=img, file_name=img.name[:255])
 
         return Response(WeeklyReportExtraSerializer(extra).data,
                         status=status.HTTP_201_CREATED)
@@ -411,12 +411,12 @@ class WeeklyReportViewSet(viewsets.ReadOnlyModelViewSet):
         from django.shortcuts import get_object_or_404
         extra = get_object_or_404(WeeklyReportExtra, id=extra_id, weekly_report=report)
         from apps.core.uploads import validate_uploads
-        error = validate_uploads(request.FILES.getlist("images"), kind="image")
+        error = validate_uploads(request.FILES.getlist("images"), kind="document")
         if error:
             return Response({"detail": error}, status=400)
         created = []
         for img in request.FILES.getlist("images"):
-            obj = WeeklyReportExtraImage.objects.create(extra=extra, image=img)
+            obj = WeeklyReportExtraImage.objects.create(extra=extra, image=img, file_name=img.name[:255])
             created.append(obj)
         return Response(WeeklyReportExtraImageSerializer(created, many=True).data,
                         status=status.HTTP_201_CREATED)

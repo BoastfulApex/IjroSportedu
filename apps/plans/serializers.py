@@ -1,5 +1,8 @@
+import os
+
 from rest_framework import serializers
 from apps.core.files import signed_file_url
+from apps.core.uploads import IMAGE_EXT
 from apps.tasks.models import Task, TaskHistory
 from .models import (
     WorkPlan, WorkPlanItem,
@@ -116,11 +119,17 @@ class WorkPlanListSerializer(serializers.ModelSerializer):
 # ── DailyReport ───────────────────────────────────────────────────────────────
 
 class SignedImageMixin:
-    """`image` — /media/ havolasi o'rniga imzolangan havola (/media/ nginx'da yopiq)."""
+    """`image` — /media/ havolasi o'rniga imzolangan havola (/media/ nginx'da yopiq).
+
+    Ilova rasm yoki boshqa fayl bo'lishi mumkin: `file_name` (asl nom) va `is_image` qo'shiladi.
+    """
 
     def to_representation(self, instance):
         ret = super().to_representation(instance)
-        ret["image"] = signed_file_url(self.context.get("request"), instance.image)
+        name = instance.file_name or os.path.basename(instance.image.name or "")
+        ret["image"] = signed_file_url(self.context.get("request"), instance.image, name)
+        ret["file_name"] = name
+        ret["is_image"] = os.path.splitext(instance.image.name or "")[1].lower() in IMAGE_EXT
         return ret
 
 

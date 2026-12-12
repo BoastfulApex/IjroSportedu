@@ -81,3 +81,56 @@ class ReportVisibilityTests(TestCase):
         self.client.force_authenticate(self.order_clerk)
         resp = self.client.post(f"/api/plans/work-plans/{plan.id}/approve/")
         self.assertIn(resp.status_code, (403, 404))
+
+
+class ReportAttachmentTests(TestCase):
+    """Kunlik/haftalik hisobotga rasmdan tashqari hujjat (PDF, Word…) ham biriktiriladi."""
+
+    def setUp(self):
+        import tempfile
+
+        from django.test import override_settings
+
+        self._media = override_settings(MEDIA_ROOT=tempfile.mkdtemp())
+        self._media.enable()
+        self.addCleanup(self._media.disable)
+
+        org = Organization.objects.create(name="Institut", org_type="MAIN")
+        dept = Department.objects.create(name="A bo'lim", organization=org)
+        self.author = User.objects.create_user(email="a@test.uz", password="Parol-12345", is_active=True)
+        UserRoleAssignment.objects.create(user=self.author, role=UserRoleAssignment.Role.EMPLOYEE,
+                                          organization=org, department=dept)
+        self.report = DailyReport.objects.create(
+            department=dept, author=self.author, date=datetime.date(2026, 12, 12), content="Ish")
+        self.weekly = WeeklyReport.objects.create(
+            department=dept, year=2026, week_number=50,
+            week_start=datetime.date(2026, 12, 7), week_end=datetime.date(2026, 12, 13))
+        self.client = APIClient()
+        self.client.force_authenticate(self.author)
+
+    @staticmethod
+    def _pdf(name="Hisobot.pdf"):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        return SimpleUploadedFile(name, b"%PDF-1.4\n%test\n", content_type="application/pdf")
+
+    def test_daily_report_accepts_document(self):
+        resp = self.client.post(f"/api/plans/daily-reports/{self.report.id}/images/",
+                                {"images": [self._pdf()]}, format="multipart")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data[0]["file_name"], "Hisobot.pdf")
+        self.assertFalse(resp.data[0]["is_image"])
+        self.assertTrue(resp.data[0]["image"])
+
+    def test_weekly_extra_accepts_document(self):
+        resp = self.client.post(f"/api/plans/weekly-reports/{self.weekly.id}/extras/",
+                                {"content": "", "images": [self._pdf("Dalolatnoma.pdf")]}, format="multipart")
+        self.assertEqual(resp.status_code, 201, resp.data)
+        self.assertEqual(resp.data["images"][0]["file_name"], "Dalolatnoma.pdf")
+
+    def test_dangerous_file_rejected(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        bad = SimpleUploadedFile("x.html", b"<html><script>alert(1)</script>", content_type="text/html")
+        resp = self.client.post(f"/api/plans/daily-reports/{self.report.id}/images/",
+                                {"images": [bad]}, format="multipart")
+        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(self.report.images.count(), 0)
