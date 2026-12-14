@@ -217,6 +217,19 @@ class NominationTests(TestCase):
         my = self.as_user(self.rector).get("/api/evaluations/voters/my/").data
         self.assertEqual(my[0]["blocked_candidate_ids"], [])
 
+    def test_results_voters_only_for_admin(self):
+        """Rektor faqat ballarni ko'radi, kim kimga ovoz bergani — faqat super admin."""
+        (a, b, c, d), own, voter, leader = self._setup_vote()
+        self.as_user(self.kadr_head).post(f"/api/evaluations/voters/{voter.id}/submit/", {"votes": [
+            {"place": 1, "candidate": a.id}, {"place": 2, "candidate": b.id}, {"place": 3, "candidate": c.id}]},
+            format="json")
+        url = f"/api/evaluations/nominations/{self.nom.id}/results/"
+        rows = self.as_user(self.rector).get(url).data
+        self.assertEqual(rows[0]["points"], 10)
+        self.assertTrue(all("votes" not in r for r in rows))
+        rows = self.as_user(self.admin).get(url).data
+        self.assertEqual(rows[0]["votes"][0]["voter_name"], "Kadrlar bo'limi")
+
     def test_fewer_candidates_than_places(self):
         a = EvaluationCandidate.objects.create(nomination=self.nom, full_name="Yolg'iz")
         voter = NominationVoter.objects.create(nomination=self.nom, user=self.devon_head)

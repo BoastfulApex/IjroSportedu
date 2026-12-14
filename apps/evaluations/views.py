@@ -110,7 +110,8 @@ class NominationViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
         nomination = self.get_object()
         if not (can_view_results(request.user) or nomination.campaign.results_public):
             raise PermissionDenied("Ruxsat yo'q")
-        return Response(services.results(nomination))
+        # Kim kimga ovoz bergani — faqat super admin; rektor va boshqalar faqat ballarni ko'radi
+        return Response(services.results(nomination, with_votes=can_manage(request.user)))
 
 
 class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):

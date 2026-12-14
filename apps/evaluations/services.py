@@ -11,8 +11,9 @@ from .models import EvaluationVote, NominationVoter
 PERSONAL = Q(department__isnull=True, chair__isnull=True)
 
 
-def results(nomination):
-    """Ballar yig'indisi bo'yicha reyting. Teng ballda — ko'proq 1-o'rin, so'ng 2-, 3-o'rin va h.k."""
+def results(nomination, with_votes=False):
+    """Ballar yig'indisi bo'yicha reyting. Teng ballda — ko'proq 1-o'rin, so'ng 2-, 3-o'rin va h.k.
+    with_votes — har nomzodga kim qaysi o'rinni bergani (faqat super admin uchun)."""
     votes = (
         EvaluationVote.objects.filter(voter__nomination=nomination)
         .select_related("candidate", "voter__user", "voter__department", "voter__chair")
@@ -31,19 +32,21 @@ def results(nomination):
                 "points": 0,
                 "leader_points": 0,
                 "places": [0] * nomination.places,
-                "votes": [],
             }
+            if with_votes:
+                row["votes"] = []
         row["points"] += vote.points
         if vote.voter.is_leader:
             row["leader_points"] += vote.points
         if 1 <= vote.place <= nomination.places:
             row["places"][vote.place - 1] += 1
-        row["votes"].append({
-            "voter_name": vote.voter.label,
-            "is_leader": vote.voter.is_leader,
-            "place": vote.place,
-            "points": vote.points,
-        })
+        if with_votes:
+            row["votes"].append({
+                "voter_name": vote.voter.label,
+                "is_leader": vote.voter.is_leader,
+                "place": vote.place,
+                "points": vote.points,
+            })
 
     ranked = sorted(table.values(), key=lambda r: (-r["points"], *[-c for c in r["places"]], r["full_name"]))
     rank = 0
