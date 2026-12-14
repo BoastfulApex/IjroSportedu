@@ -202,6 +202,21 @@ class NominationTests(TestCase):
                            {"places": 2, "points": [10, 8], "leader_points": [15, 12]}, format="json")
         self.assertEqual(r.status_code, 400)
 
+    def test_own_unit_hidden_from_ballot(self):
+        """Bo'lim o'zini tanlay olmaydi: platformadan bog'langan va Excel'dan nomi bo'yicha."""
+        (a, b, c, d), own, voter, leader = self._setup_vote()
+        excel_own = EvaluationCandidate.objects.create(nomination=self.nom, full_name="Kadrlar  bo’limi")
+        api = self.as_user(self.kadr_head)
+        my = api.get("/api/evaluations/voters/my/").data
+        self.assertEqual(set(my[0]["blocked_candidate_ids"]), {own.id, excel_own.id})
+        bad = api.post(f"/api/evaluations/voters/{voter.id}/submit/", {"votes": [
+            {"place": 1, "candidate": excel_own.id}, {"place": 2, "candidate": a.id},
+            {"place": 3, "candidate": b.id}]}, format="json")
+        self.assertEqual(bad.status_code, 400)
+        # Rektor uchun hech narsa yopilmagan
+        my = self.as_user(self.rector).get("/api/evaluations/voters/my/").data
+        self.assertEqual(my[0]["blocked_candidate_ids"], [])
+
     def test_fewer_candidates_than_places(self):
         a = EvaluationCandidate.objects.create(nomination=self.nom, full_name="Yolg'iz")
         voter = NominationVoter.objects.create(nomination=self.nom, user=self.devon_head)

@@ -234,13 +234,21 @@ class MyNominationSerializer(serializers.ModelSerializer):
     place_points = serializers.SerializerMethodField()
     is_submitted = serializers.BooleanField(read_only=True)
     votes = VoteReadSerializer(many=True, read_only=True)
+    # O'zi va o'z bo'limi / kafedrasi — byulletenda ko'rsatilmaydi
+    blocked_candidate_ids = serializers.SerializerMethodField()
 
     class Meta:
         model = NominationVoter
         fields = [
             "id", "campaign", "nomination_id", "nomination_name", "description", "voter_label", "criteria",
-            "places", "place_points", "is_leader", "is_submitted", "submitted_at", "votes",
+            "places", "place_points", "is_leader", "is_submitted", "submitted_at", "votes", "blocked_candidate_ids",
         ]
+
+    def get_blocked_candidate_ids(self, obj):
+        request = self.context.get("request")
+        if request is None:
+            return []
+        return sorted(services.blocked_candidate_ids(obj, request.user))
 
     def get_voter_label(self, obj):
         """Bo'lim / kafedra nomidan bo'lsa — uning nomi, shaxsan bo'lsa — bo'sh."""
@@ -279,13 +287,12 @@ class SubmitVotesSerializer(serializers.Serializer):
             raise serializers.ValidationError({"detail": "Bitta nomzodni bir nechta o'ringa qo'yib bo'lmaydi"})
         if any(c.user_id == user.id for c in chosen):
             raise serializers.ValidationError({"detail": "O'zingizga ovoz bera olmaysiz"})
-        dept_ids, chair_ids = services.own_unit_ids(voter, user)
-        if any((c.department_id in dept_ids) or (c.chair_id in chair_ids) for c in chosen):
+        blocked = services.blocked_candidate_ids(voter, user)
+        if any(c.id in blocked for c in chosen):
             raise serializers.ValidationError({"detail": "O'z bo'limingiz / kafedrangizga ovoz bera olmaysiz"})
 
         # Ovoz berish mumkin bo'lgan nomzodlar soni o'rinlardan kam bo'lsa — hammasi tanlanadi
-        eligible = nomination.candidates.exclude(user=user).exclude(department_id__in=dept_ids)
-        eligible = eligible.exclude(chair_id__in=chair_ids).count()
+        eligible = nomination.candidates.exclude(id__in=blocked).count()
         need = min(nomination.places, eligible)
         if need == 0:
             raise serializers.ValidationError({"detail": "Bu nominatsiyada siz ovoz bera oladigan nomzod yo'q"})

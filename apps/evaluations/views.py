@@ -186,7 +186,7 @@ class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
     @action(detail=False, methods=["get"])
     def my(self, request):
         """Ochiq davrdagi byulletenlarim (eslatma oynasi va baholash sahifasi uchun)."""
-        return Response(MyNominationSerializer(self.get_queryset(), many=True).data)
+        return Response(MyNominationSerializer(self.get_queryset(), many=True, context={"request": request}).data)
 
     @action(detail=True, methods=["post"])
     def submit(self, request, pk=None):
@@ -195,7 +195,7 @@ class NominationVoterViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         voter = get_object_or_404(self.get_queryset(), pk=pk)
-        return Response(MyNominationSerializer(voter).data)
+        return Response(MyNominationSerializer(voter, context={"request": request}).data)
 
 
 class EvaluationCandidateViewSet(ManageOnlyWriteMixin, viewsets.ModelViewSet):

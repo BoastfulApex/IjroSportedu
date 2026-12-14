@@ -211,3 +211,22 @@ def own_unit_ids(voter, user):
         set(roles.exclude(department=None).values_list("department_id", flat=True)),
         set(roles.exclude(chair=None).values_list("chair_id", flat=True)),
     )
+
+
+def _norm_name(value):
+    return " ".join(str(value or "").translate(str.maketrans({c: "'" for c in "ʻʼ‘’`´"})).lower().split())
+
+
+def blocked_candidate_ids(voter, user):
+    """Ovoz beruvchi tanlay olmaydigan nomzodlar: o'zi, o'z bo'limi / kafedrasi (platformadan bog'langan
+    yoki Excel/qo'lda qo'shilgan — nomi bo'yicha)."""
+    dept_ids, chair_ids = own_unit_ids(voter, user)
+    own_names = {_norm_name(n) for n in Department.objects.filter(id__in=dept_ids).values_list("name", flat=True)}
+    own_names |= {_norm_name(n) for n in Chair.objects.filter(id__in=chair_ids).values_list("name", flat=True)}
+    blocked = set()
+    rows = voter.nomination.candidates.values_list("id", "user_id", "department_id", "chair_id", "source", "full_name")
+    for cid, user_id, dept_id, chair_id, source, full_name in rows:
+        if (user_id == user.id or dept_id in dept_ids or chair_id in chair_ids
+                or (source == "MANUAL" and _norm_name(full_name) in own_names)):
+            blocked.add(cid)
+    return blocked
