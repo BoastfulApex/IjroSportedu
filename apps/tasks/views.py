@@ -319,40 +319,11 @@ class TaskViewSet(viewsets.ModelViewSet):
         new_status = serializer.validated_data["status"]
         comment_text = serializer.validated_data.get("comment", "")
 
-        # Status o'zgartirish uchun ruxsat tekshiruvi:
-        # Rasmiy ijrochi YOKI target bo'lim a'zosi bo'lishi kerak
-        # (SUBMITTED — alohida tekshiruv pastda)
-        active_statuses_for_check = [
-            Task.Status.ACCEPTED, Task.Status.IN_PROGRESS, Task.Status.RETURNED
-        ]
-        if new_status in active_statuses_for_check:
-            is_assignee = task.assignees.filter(user=request.user).exists()
-            if not is_assignee:
-                user_dept_ids = list(
-                    request.user.role_assignments.filter(is_active=True)
-                    .exclude(department=None)
-                    .values_list("department_id", flat=True)
-                )
-                in_target_dept = (
-                    task.target_department_id and
-                    task.target_department_id in user_dept_ids
-                )
-                if not in_target_dept:
-                    return Response(
-                        {"detail": "Siz bu topshiriqning ijrochisi emassiz"},
-                        status=status.HTTP_403_FORBIDDEN,
-                    )
-
-        # Hisobot topshirish — faqat ASOSIY ijrochi
-        if new_status == Task.Status.SUBMITTED:
-            is_primary = task.assignees.filter(
-                user=request.user, is_primary=True
-            ).exists()
-            if not is_primary:
-                return Response(
-                    {"detail": "Hisobot faqat asosiy ijrochi tomonidan topshirilishi mumkin"},
-                    status=status.HTTP_403_FORBIDDEN,
-                )
+        # Kim qaysi statusga o'tkaza oladi — apps/tasks/permissions.py
+        from .permissions import status_change_error
+        error = status_change_error(request.user, task, new_status)
+        if error:
+            return Response({"detail": error}, status=status.HTTP_403_FORBIDDEN)
 
         from django.utils import timezone as tz
         old_status = task.status
@@ -863,8 +834,10 @@ class MeetingViewSet(viewsets.ModelViewSet):
                 meeting=meeting,
             )
 
-            # Ijrochilar
-            primary_set = False
+            # Ijrochilar — asosiy ijrochi bir nechta bo'lishi mumkin; bitta foydalanuvchi bir marta.
+            # Hech biri asosiy belgilanmagan bo'lsa — birinchisi asosiy.
+            added_users = set()
+            has_primary = any(a.get("is_primary") for a in assignees_data if a.get("user"))
             for a in assignees_data:
                 a_user_id  = a.get("user")
                 a_is_prim  = bool(a.get("is_primary", False))
@@ -872,7 +845,7 @@ class MeetingViewSet(viewsets.ModelViewSet):
                 a_org_id   = a.get("organization")
                 a_dept_id  = a.get("department")
 
-                if not a_user_id:
+                if not a_user_id or a_user_id in added_users:
                     continue
 
                 try:
@@ -880,8 +853,8 @@ class MeetingViewSet(viewsets.ModelViewSet):
                 except User.DoesNotExist:
                     continue
 
-                if a_is_prim and primary_set:
-                    a_is_prim = False  # faqat bitta primary
+                if not has_primary:
+                    a_is_prim = has_primary = True
 
                 TaskAssignee.objects.create(
                     task=task,
@@ -892,8 +865,7 @@ class MeetingViewSet(viewsets.ModelViewSet):
                     is_primary=a_is_prim,
                     is_leader=a_is_lead,
                 )
-                if a_is_prim:
-                    primary_set = True
+                added_users.add(a_user_id)
 
             # org_targets
             TaskOrganizationTarget.objects.create(

@@ -265,7 +265,14 @@ class TaskDetailSerializer(serializers.ModelSerializer):
         return obj.check_overdue()
 
     def get_valid_transitions(self, obj):
-        return Task.VALID_TRANSITIONS.get(obj.status, [])
+        """Holat zanjiri bo'yicha mumkin bo'lgan va shu foydalanuvchiga ruxsat etilgan o'tishlar."""
+        from .permissions import status_change_error
+
+        transitions = Task.VALID_TRANSITIONS.get(obj.status, [])
+        request = self.context.get("request")
+        if request is None or not request.user.is_authenticated:
+            return transitions
+        return [s for s in transitions if status_change_error(request.user, obj, s) is None]
 
 
 
