@@ -53,9 +53,9 @@ class TaskAssigneeSerializer(serializers.ModelSerializer):
             "department", "department_name",
             "chair", "chair_name",
             "position",
-            "is_primary", "is_leader", "assigned_at",
+            "is_primary", "is_leader", "assigned_at", "closed_at",
         ]
-        read_only_fields = ["assigned_at"]
+        read_only_fields = ["assigned_at", "closed_at"]
 
     def get_position(self, obj):
         """Bo'lim/kafedra bo'lmasa foydalanuvchining lavozimini qaytaradi."""
@@ -321,6 +321,18 @@ class TaskCreateSerializer(serializers.ModelSerializer):
 class TaskStatusUpdateSerializer(serializers.Serializer):
     status = serializers.ChoiceField(choices=Task.Status.choices)
     comment = serializers.CharField(required=False, allow_blank=True)
+    # Faqat CLOSED uchun: topshiriq yopiladigan asosiy ijrochilar (user id). Berilmasa — hammasi
+    assignees = serializers.ListField(child=serializers.IntegerField(), required=False, allow_empty=False)
+
+    def validate(self, attrs):
+        if "assignees" in attrs:
+            if attrs["status"] != Task.Status.CLOSED:
+                raise serializers.ValidationError({"detail": "Ijrochilar faqat yopishda tanlanadi"})
+            open_ids = set(self.context["task"].open_primaries().values_list("user_id", flat=True))
+            if not set(attrs["assignees"]) <= open_ids:
+                raise serializers.ValidationError(
+                    {"detail": "Tanlangan ijrochi asosiy emas yoki u uchun topshiriq allaqachon yopilgan"})
+        return attrs
 
     def validate_status(self, value):
         task = self.context.get("task")

@@ -105,8 +105,11 @@ def send_status_change_notification(self, task_id, old_status, new_status):
         recipients = set()
         if task.creator:
             recipients.add(task.creator.id)
+        partially_closed = new_status != Task.Status.CLOSED
         for a in task.assignees.all():
-            recipients.add(a.user_id)
+            # O'zi uchun yopilgan ijrochiga qolganlarning holati yuborilmaydi
+            if not (partially_closed and a.closed_at):
+                recipients.add(a.user_id)
 
         for rid in recipients:
             _create_notification(rid, title, message, "TASK_STATUS_CHANGED", task_id=task.id)
@@ -194,7 +197,8 @@ def send_deadline_warnings():
         if task.creator:
             recipients.add(task.creator_id)
         for a in task.assignees.all():
-            recipients.add(a.user_id)
+            if not a.closed_at:
+                recipients.add(a.user_id)
         for rid in recipients:
             _create_notification(rid, title, message, "DEADLINE_WARNING", task_id=task.id)
             _send_web_push(rid, title, message, task_id=task.id)

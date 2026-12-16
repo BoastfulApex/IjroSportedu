@@ -331,11 +331,16 @@ class TaskViewSet(viewsets.ModelViewSet):
 
         from django.utils import timezone as tz
         old_status = task.status
-        task.status = new_status
-        if new_status == Task.Status.SUBMITTED and not task.submitted_at:
-            task.submitted_at = tz.now()
-        task._actor = request.user
-        task.save()
+        if new_status == Task.Status.CLOSED:
+            # Bir nechta asosiy ijrochidan bir qismi tanlansa — task.status IN_PROGRESS bo'lib qoladi
+            task.close_for(request.user, serializer.validated_data.get("assignees"))
+            new_status = task.status
+        else:
+            task.status = new_status
+            if new_status == Task.Status.SUBMITTED and not task.submitted_at:
+                task.submitted_at = tz.now()
+            task._actor = request.user
+            task.save()
 
         if comment_text:
             from apps.core.html import clean_html
@@ -475,6 +480,13 @@ class TaskViewSet(viewsets.ModelViewSet):
             old_value=assignee.user.full_name,
         )
         assignee.delete()
+        # Yopilmagan oxirgi asosiy ijrochi olib tashlansa, topshiriq ijrochisiz ochiq qolmasin
+        if (
+            task.status != Task.Status.CLOSED
+            and TaskAssignee.objects.filter(task=task, is_primary=True).exists()
+            and not task.open_primaries().exists()
+        ):
+            task.close_for(request.user)
         return Response(status=status.HTTP_204_NO_CONTENT)
 
     @action(detail=True, methods=["post", "get"], url_path="attachments",

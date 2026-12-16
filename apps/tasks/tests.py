@@ -144,3 +144,89 @@ class CreatedByMeFilterTests(TestCase):
         self.assertEqual([t["id"] for t in resp.data["results"]], [own.pk])
         self.assertEqual(resp.data["results"][0]["status"], "IN_PROGRESS")
         self.assertEqual(client.get("/api/tasks/", {"created_by_me": "true", "status": "CLOSED"}).data["count"], 0)
+
+
+class CloseForAssigneeTests(TestCase):
+    """Bir nechta asosiy ijrochi: topshiriq har biri uchun alohida yopiladi."""
+
+    def setUp(self):
+        Role = UserRoleAssignment.Role
+        self.org = Organization.objects.create(name="Institut", org_type="MAIN")
+
+        def user(email, role):
+            u = User.objects.create_user(email=email, password="Parol-12345", is_active=True)
+            UserRoleAssignment.objects.create(user=u, organization=self.org, role=role)
+            return u
+
+        self.a = user("a@test.uz", Role.EMPLOYEE)
+        self.b = user("b@test.uz", Role.EMPLOYEE)
+        self.helper = user("y@test.uz", Role.EMPLOYEE)
+        self.controller = user("n@test.uz", Role.TASK_CONTROLLER)
+        self.task = Task.objects.create(
+            title="T", description="x", creator=self.controller, target_organization=self.org,
+            status=Task.Status.IN_PROGRESS,
+        )
+        for u, primary in ((self.a, True), (self.b, True), (self.helper, False)):
+            TaskAssignee.objects.create(task=self.task, user=u, organization=self.org, is_primary=primary)
+        self.client = APIClient()
+
+    def _set(self, user, new_status, **extra):
+        self.client.force_authenticate(user)
+        return self.client.patch(
+            f"/api/tasks/{self.task.pk}/status/", {"status": new_status, **extra}, format="json")
+
+    def _submit_and_approve(self, user):
+        self.assertEqual(self._set(user, "SUBMITTED").status_code, 200)
+        self.assertEqual(self._set(self.controller, "APPROVED").status_code, 200)
+
+    def _closed(self):
+        return set(self.task.assignees.filter(closed_at__isnull=False).values_list("user_id", flat=True))
+
+    def test_close_one_keeps_task_open_for_the_other(self):
+        self._submit_and_approve(self.a)
+        resp = self._set(self.controller, "CLOSED", assignees=[self.a.pk])
+        self.assertEqual(resp.status_code, 200, resp.data)
+        self.assertEqual(resp.data["status"], "IN_PROGRESS")
+        closed_at = {x["user"]: x["closed_at"] for x in resp.data["assignees"]}
+        self.assertTrue(closed_at[self.a.pk])
+        self.assertIsNone(closed_at[self.b.pk])
+        self.task.refresh_from_db()
+        self.assertIsNone(self.task.submitted_at)
+        self.assertEqual(self._closed(), {self.a.pk})
+
+        # Yopilgan ijrochi qayta topshira olmaydi, ikkinchisi davom etadi va oxirida topshiriq yopiladi
+        self.assertEqual(self._set(self.a, "SUBMITTED").status_code, 403)
+        self._submit_and_approve(self.b)
+        self.assertEqual(self._set(self.controller, "CLOSED", assignees=[self.b.pk]).data["status"], "CLOSED")
+        self.assertEqual(self._closed(), {self.a.pk, self.b.pk})
+
+    def test_close_without_selection_closes_for_all(self):
+        self._submit_and_approve(self.a)
+        self.assertEqual(self._set(self.controller, "CLOSED").data["status"], "CLOSED")
+        self.assertEqual(self._closed(), {self.a.pk, self.b.pk})
+
+    def test_invalid_selection_and_permissions(self):
+        self._submit_and_approve(self.a)
+        self.assertEqual(self._set(self.controller, "CLOSED", assignees=[self.helper.pk]).status_code, 400)
+        self.assertEqual(self._set(self.controller, "RETURNED", assignees=[self.a.pk]).status_code, 400)
+        self.assertEqual(self._set(self.b, "CLOSED", assignees=[self.b.pk]).status_code, 403)
+        self.assertEqual(self._closed(), set())
+
+    def test_removing_last_open_primary_closes_task(self):
+        self._submit_and_approve(self.a)
+        self._set(self.controller, "CLOSED", assignees=[self.a.pk])
+        self.client.delete(f"/api/tasks/{self.task.pk}/assignees/{self.b.pk}/")
+        self.task.refresh_from_db()
+        self.assertEqual(self.task.status, "CLOSED")
+
+    def test_closed_assignee_gets_no_further_status_notifications(self):
+        from apps.notifications.models import Notification
+        from apps.notifications.tasks import send_status_change_notification
+
+        self._submit_and_approve(self.a)
+        self._set(self.controller, "CLOSED", assignees=[self.a.pk])
+        Notification.objects.all().delete()
+        send_status_change_notification(self.task.pk, "APPROVED", "IN_PROGRESS")
+        recipients = set(Notification.objects.values_list("recipient_id", flat=True))
+        self.assertNotIn(self.a.pk, recipients)
+        self.assertIn(self.b.pk, recipients)

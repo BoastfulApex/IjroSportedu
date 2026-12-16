@@ -9,6 +9,8 @@ Zanjir: CREATED → ACCEPTED → IN_PROGRESS → SUBMITTED → APPROVED → CLOS
 - CLOSED: monitoring bo'lim, super admin yoki topshiriq nazoratchisi.
 - Hisobotni topshirgan asosiy ijrochi o'z hisobotini tasdiqlay / yopa olmaydi (super admindan tashqari):
   boshliqning o'zi topshirgan bo'lsa — monitoring bo'lim tasdiqlaydi.
+- Bir nechta asosiy ijrochi bo'lsa, topshiriq ularning bir qismi uchun yopilishi mumkin (Task.close_for):
+  o'zi uchun yopilgan ijrochi endi ijro bosqichlarini o'zgartira olmaydi.
 - RETURNED: CREATED da — ijrochi rad etadi; SUBMITTED da — tasdiqlay oladiganlar; boshqa holatlarda —
   monitoring bo'lim va admin.
 """
@@ -64,7 +66,8 @@ def _is_manager(user):
 
 
 def _is_primary_assignee(user, task):
-    return task.assignees.filter(user=user, is_primary=True).exists()
+    """Topshiriq hali o'zi uchun yopilmagan asosiy ijrochi."""
+    return task.assignees.filter(user=user, is_primary=True, closed_at__isnull=True).exists()
 
 
 def can_approve(user, task):
@@ -79,6 +82,11 @@ def can_approve(user, task):
 def status_change_error(user, task, new_status):
     """Ruxsat bo'lmasa — o'zbekcha xabar, bo'lsa — None."""
     S = Task.Status
+    if new_status in (S.ACCEPTED, S.IN_PROGRESS, S.SUBMITTED) and task.assignees.filter(
+        user=user, closed_at__isnull=False
+    ).exists():
+        return "Topshiriq siz uchun yopilgan"
+
     if new_status in (S.ACCEPTED, S.IN_PROGRESS):
         if task.assignees.filter(user=user).exists() or _is_target_member(user, task):
             return None

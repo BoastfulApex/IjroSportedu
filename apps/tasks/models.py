@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import models, transaction
 from django.conf import settings
 from django.utils import timezone
 
@@ -148,6 +148,37 @@ class Task(models.Model):
     def can_transition_to(self, new_status):
         return new_status in self.VALID_TRANSITIONS.get(self.status, [])
 
+    def open_primaries(self):
+        """Topshiriq hali yopilmagan asosiy ijrochilar."""
+        return TaskAssignee.objects.filter(task=self, is_primary=True, closed_at__isnull=True)
+
+    @transaction.atomic
+    def close_for(self, actor, user_ids=None):
+        """Topshiriqni tanlangan asosiy ijrochilar uchun yopadi (user_ids=None — hammasi uchun).
+
+        Yopilmagan asosiy ijrochi qolsa — topshiriq ular uchun IN_PROGRESS ga qaytadi va yangi
+        hisobot kutiladi; hech kim qolmasa — topshiriq to'liq CLOSED bo'ladi.
+        """
+        closing = self.open_primaries()
+        if user_ids is not None:
+            closing = closing.filter(user_id__in=user_ids)
+            names = [a.user.full_name for a in closing.select_related("user")]
+            if names:
+                TaskHistory.objects.create(
+                    task=self, actor=actor, action="Ijrochi uchun yopildi", new_value=", ".join(names)[:500],
+                )
+        closing.update(closed_at=timezone.now(), closed_by=actor)
+        # get_queryset() prefetch qilgan eski ro'yxat javobga tushmasin
+        getattr(self, "_prefetched_objects_cache", {}).pop("assignees", None)
+
+        if self.open_primaries().exists():
+            self.status = self.Status.IN_PROGRESS
+            self.submitted_at = None  # qolganlarning hisoboti hali topshirilmagan
+        else:
+            self.status = self.Status.CLOSED
+        self._actor = actor
+        self.save()
+
 
 class TaskOrganizationTarget(models.Model):
     """
@@ -220,6 +251,15 @@ class TaskAssignee(models.Model):
         on_delete=models.SET_NULL,
         null=True,
         related_name="task_assignments_given",
+    )
+    # Bir nechta asosiy ijrochi bo'lsa — topshiriq har biri uchun alohida yopiladi
+    closed_at = models.DateTimeField(null=True, blank=True, verbose_name="Ijrochi uchun yopilgan vaqt")
+    closed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True, blank=True,
+        related_name="+",
+        verbose_name="Kim yopdi",
     )
 
     class Meta:
