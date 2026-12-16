@@ -136,6 +136,10 @@ class TaskViewSet(viewsets.ModelViewSet):
         if self.request.query_params.get("only_assignee") == "true":
             return qs.filter(assignees__user=user).distinct()
 
+        # ?created_by_me=true — o'zi yaratgan topshiriqlar (rahbar ijro holatini kuzatadi)
+        if self.request.query_params.get("created_by_me") == "true":
+            return qs.filter(creator=user)
+
         # ?my_tasks=true — o'zi ijrochi YOKI target_department xodimi bo'lgan topshiriqlar
         if self.request.query_params.get("my_tasks") == "true":
             active_roles = user.role_assignments.filter(is_active=True)

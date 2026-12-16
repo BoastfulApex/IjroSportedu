@@ -119,3 +119,28 @@ class StatusPermissionTests(TestCase):
         task = self._task(self.worker)
         self.assertEqual(self._set(self.worker, task, "RETURNED").status_code, 403)
         self.assertEqual(self._set(self.head, task, "RETURNED").status_code, 200)
+
+
+class CreatedByMeFilterTests(TestCase):
+    """Tashkilot rahbari "Mening topshiriqlarim"da faqat o'zi yaratganlarini ko'radi."""
+
+    def test_leader_sees_only_created_tasks(self):
+        org = Organization.objects.create(name="Institut", org_type="MAIN")
+        leader, other = (
+            User.objects.create_user(email=e, password="Parol-12345", is_active=True)
+            for e in ("r@test.uz", "o@test.uz")
+        )
+        UserRoleAssignment.objects.create(
+            user=leader, organization=org, role=UserRoleAssignment.Role.INSTITUTE_LEADER)
+        own = Task.objects.create(
+            title="Meniki", description="x", creator=leader, target_organization=org,
+            status=Task.Status.IN_PROGRESS)
+        Task.objects.create(title="Boshqa", description="x", creator=other, target_organization=org)
+
+        client = APIClient()
+        client.force_authenticate(leader)
+        self.assertEqual(client.get("/api/tasks/").data["count"], 2)
+        resp = client.get("/api/tasks/", {"created_by_me": "true"})
+        self.assertEqual([t["id"] for t in resp.data["results"]], [own.pk])
+        self.assertEqual(resp.data["results"][0]["status"], "IN_PROGRESS")
+        self.assertEqual(client.get("/api/tasks/", {"created_by_me": "true", "status": "CLOSED"}).data["count"], 0)
